@@ -387,6 +387,7 @@ class ModernGUI:
         self.manual_center = None
         self.cancel_flag = False
         self.crop_size = tk.IntVar(value=400)
+        self._preview_win = None
 
         self.center_window()
         self.create_widgets()
@@ -436,198 +437,256 @@ class ModernGUI:
 
     # ── 界面构建 ──
     def create_widgets(self):
+        F = ("Microsoft YaHei", 11)
         main = ctk.CTkFrame(self.root, fg_color=self.BG_DARK, corner_radius=0)
         main.pack(fill="both", expand=True)
         ctk.CTkFrame(main, fg_color=self.ACCENT_LINE, height=3, corner_radius=0).pack(fill="x")
 
-        # 视图容器：主界面/报告界面切换
         self.view_container = ctk.CTkFrame(main, fg_color=self.BG_DARK, corner_radius=0)
         self.view_container.pack(fill="both", expand=True)
 
-        # ── 主界面 ──
+        # ── 主界面（居中布局）──
         self.main_view = ctk.CTkFrame(self.view_container, fg_color=self.BG_DARK, corner_radius=0)
         self.main_view.pack(fill="both", expand=True)
-        content = ctk.CTkFrame(self.main_view, fg_color=self.BG_DARK, corner_radius=0)
-        content.pack(fill="both", expand=True, padx=40, pady=30)
 
-        ctk.CTkLabel(content, text="清晰度筛选器",
-                     font=("Microsoft YaHei", 26), text_color=self.TEXT_PRI).pack(pady=(0, 4))
-        ctk.CTkLabel(content, text="从多张相似照片中自动挑选最清晰的一张",
-                     font=("Microsoft YaHei", 11), text_color=self.TEXT_SEC).pack()
+        center = ctk.CTkFrame(self.main_view, fg_color=self.BG_DARK, corner_radius=0)
+        center.place(relx=0.5, rely=0.5, anchor="center", relwidth=0.8)
 
-        drop_outer = ctk.CTkFrame(content, fg_color="transparent", corner_radius=12,
-                                  border_width=2, border_color=self.BORDER_DARK)
-        drop_outer.pack(fill="both", expand=True, pady=25)
-        drop_outer.pack_propagate(False)
-        self.drop_frame = tk.Frame(drop_outer, bg=self.CARD_DARK, highlightthickness=0)
-        self.drop_frame.pack(fill="both", expand=True, padx=2, pady=2)
+        ctk.CTkLabel(center, text="SharpnessPicker", font=("Microsoft YaHei", 22, "bold"),
+                     text_color=self.TEXT_PRI).pack()
+        ctk.CTkLabel(center, text="从多张相似照片中自动挑选最清晰的一张",
+                     font=("Microsoft YaHei", 10), text_color=self.TEXT_SEC).pack(pady=(2, 16))
+
+        # 拖拽区
+        drop = ctk.CTkFrame(center, fg_color=self.CARD_DARK, corner_radius=10, border_width=1,
+                            border_color=self.BORDER_DARK)
+        drop.pack(fill="x", pady=(0, 14))
+        drop.configure(height=120)
+        drop.pack_propagate(False)
+        self.drop_frame = tk.Frame(drop, bg=self.CARD_DARK, highlightthickness=0)
+        self.drop_frame.place(relx=0.5, rely=0.5, anchor="center")
         self.drop_inner = tk.Frame(self.drop_frame, bg=self.CARD_DARK)
-        self.drop_inner.place(relx=0.5, rely=0.5, anchor="center")
-        tk.Label(self.drop_inner, text="📸", font=("Segoe UI", 44),
-                 bg=self.CARD_DARK, fg=self.TEXT_MUTED).pack(pady=(0, 8))
-        tk.Label(self.drop_inner, text="拖拽照片到此处",
-                 font=("Microsoft YaHei", 13), bg=self.CARD_DARK, fg=self.TEXT_SEC).pack()
-        tk.Label(self.drop_inner, text="支持 JPG / PNG / RAW 格式 ｜ 也可点击下方按钮选择",
-                 font=("Microsoft YaHei", 9), bg=self.CARD_DARK, fg=self.TEXT_MUTED).pack(pady=(5, 0))
+        self.drop_inner.pack()
+        tk.Label(self.drop_inner, text="📸", font=("Segoe UI", 28),
+                 bg=self.CARD_DARK, fg=self.TEXT_MUTED).pack(pady=(0, 2))
+        tk.Label(self.drop_inner, text="拖拽照片到此处  或  点击下方按钮选择",
+                 font=("Microsoft YaHei", 11), bg=self.CARD_DARK, fg=self.TEXT_SEC).pack()
+        tk.Label(self.drop_inner, text="JPG / PNG / RAW",
+                 font=("Microsoft YaHei", 8), bg=self.CARD_DARK, fg=self.TEXT_MUTED).pack(pady=(4, 0))
         if self._dnd_ok:
             self.drop_frame.drop_target_register(DND_FILES)
             self.drop_frame.dnd_bind("<<Drop>>", self.on_drop)
             self.drop_frame.dnd_bind("<<DropEnter>>", self.on_drag_enter)
             self.drop_frame.dnd_bind("<<DropLeave>>", self.on_drag_leave)
 
-        btn_frame = ctk.CTkFrame(content, fg_color=self.BG_DARK, corner_radius=0)
-        btn_frame.pack(pady=12)
-
-        # 裁切尺寸滑条
-        sf = ctk.CTkFrame(btn_frame, fg_color=self.BG_DARK, corner_radius=0)
-        sf.pack(pady=(0, 6))
-        ctk.CTkLabel(sf, text="裁切区域:", font=("Microsoft YaHei", 10),
-                     text_color=self.TEXT_SEC).pack(side="left", padx=(0, 8))
-        self.crop_slider = ctk.CTkSlider(sf, from_=100, to=1000,
-                                          variable=self.crop_size, width=160,
-                                          button_color=self.GREEN, progress_color=self.GREEN)
-        self.crop_slider.pack(side="left", padx=(0, 8))
-        self.crop_label = ctk.CTkLabel(sf, text=f"{self.crop_size.get()}×{self.crop_size.get()}",
-                                        font=("Microsoft YaHei", 10), text_color=self.TEXT_PRI, width=60)
+        # 裁切滑条
+        sf = ctk.CTkFrame(center, fg_color=self.BG_DARK, corner_radius=0)
+        sf.pack(fill="x", pady=(0, 8))
+        ctk.CTkLabel(sf, text="裁切区域", font=F, text_color=self.TEXT_SEC).pack(side="left", padx=(0, 10))
+        self.crop_slider = ctk.CTkSlider(sf, from_=100, to=1000, variable=self.crop_size,
+                                          width=160, button_color=self.GREEN, progress_color=self.GREEN)
+        self.crop_slider.pack(side="left", padx=(0, 10))
+        self.crop_label = ctk.CTkLabel(sf, text="400x400", font=F, text_color=self.TEXT_PRI, width=55)
         self.crop_label.pack(side="left")
         self.crop_size.trace_add("write", lambda *a: self.crop_label.configure(
-            text=f"{self.crop_size.get()}×{self.crop_size.get()}"))
+            text=f"{self.crop_size.get()}x{self.crop_size.get()}"))
 
         self.manual_var = ctk.BooleanVar(value=False)
-        ctk.CTkSwitch(btn_frame, text="手动框选比对区域", variable=self.manual_var,
+        ctk.CTkSwitch(center, text="手动框选比对区域", variable=self.manual_var,
                       font=("Microsoft YaHei", 10), progress_color=self.GREEN,
-                      button_color=self.GREEN, button_hover_color=self.GREEN_HOVER).pack(pady=(0, 8))
+                      button_color=self.GREEN, button_hover_color=self.GREEN_HOVER).pack(pady=(0, 12))
 
-        self.select_btn = ctk.CTkButton(btn_frame, text="📁 选择照片文件", command=self.select_files,
-                                         font=("Microsoft YaHei", 12),
+        self.select_btn = ctk.CTkButton(center, text="📁 选择照片文件", command=self.select_files,
+                                         font=("Microsoft YaHei", 13),
                                          fg_color=self.GREEN, text_color="#001e2b",
                                          hover_color=self.GREEN_HOVER,
-                                         corner_radius=25, height=42, width=220)
+                                         corner_radius=25, height=42, width=240)
         self.select_btn.pack(pady=(0, 8))
-        self.keep_btn = ctk.CTkButton(btn_frame, text="🗑️ 仅保留最清晰",
-                                       command=self.on_keep_sharpest_only,
-                                       font=("Microsoft YaHei", 12),
+        self.keep_btn = ctk.CTkButton(center, text="🗑️ 仅保留最清晰", command=self.on_keep_sharpest_only,
+                                       font=("Microsoft YaHei", 13),
                                        fg_color=self.DANGER, text_color="white",
                                        hover_color=self.DANGER_HOVER,
-                                       corner_radius=25, height=42, width=220, state="disabled")
+                                       corner_radius=25, height=42, width=240, state="disabled")
         self.keep_btn.pack()
 
-        # ── 报告界面（初始隐藏） ──
         self.report_view = ctk.CTkFrame(self.view_container, fg_color=self.BG_DARK, corner_radius=0)
 
-        # ── 进度条 ──
         self.progress_frame = ctk.CTkFrame(main, fg_color=self.BG_DARK, corner_radius=0)
-        self.progress_bar = ctk.CTkProgressBar(self.progress_frame, width=420,
+        self.progress_bar = ctk.CTkProgressBar(self.progress_frame, width=400,
                                                 fg_color=self.BORDER_DARK, progress_color=self.GREEN)
         self.progress_bar.set(0)
         self.progress_label = ctk.CTkLabel(self.progress_frame, text="",
                                            font=("Microsoft YaHei", 9), text_color=self.TEXT_SEC)
-        self.cancel_btn = ctk.CTkButton(self.progress_frame, text="✕ 取消处理",
-                                         command=self.on_cancel, font=("Microsoft YaHei", 10),
+        self.cancel_btn = ctk.CTkButton(self.progress_frame, text="✕ 取消处理", command=self.on_cancel,
+                                         font=("Microsoft YaHei", 10),
                                          fg_color=self.DANGER, text_color="white",
                                          hover_color=self.DANGER_HOVER,
-                                         corner_radius=8, width=100, height=32)
+                                         corner_radius=8, width=90, height=30)
 
-        status_frame = ctk.CTkFrame(main, fg_color=self.BG_DARK, corner_radius=0)
-        status_frame.pack(side="bottom", fill="x")
-        ctk.CTkButton(status_frame, text="关于", command=self.show_about,
+        bottom = ctk.CTkFrame(main, fg_color=self.BG_DARK, corner_radius=0)
+        bottom.pack(side="bottom", fill="x")
+        ctk.CTkButton(bottom, text="关于", command=self.show_about,
                       font=("Microsoft YaHei", 9), fg_color="transparent",
                       text_color=self.TEXT_MUTED, hover_color=self.CARD_DARK,
                       corner_radius=8, width=60, height=28).pack(side="right")
-        self.status_label = ctk.CTkLabel(status_frame, text="✅ 就绪",
+        self.status_label = ctk.CTkLabel(bottom, text="✅ 就绪",
                                          font=("Microsoft YaHei", 10), text_color=self.TEXT_SEC)
         self.status_label.pack(side="left")
 
-    # ── 功能方法 ──
     def select_files(self):
         files = filedialog.askopenfilenames(
             title="选择照片",
             filetypes=[
                 ("所有支持格式", "*.jpg *.jpeg *.png *.arw *.cr2 *.nef *.raf *.dng"),
-                ("JPEG图片", "*.jpg *.jpeg"),
-                ("PNG图片", "*.png"),
-                ("RAW文件", "*.arw *.cr2 *.nef *.raf *.dng"),
-                ("所有文件", "*.*")
-            ]
-        )
+                ("JPEG图片", "*.jpg *.jpeg"), ("PNG图片", "*.png"),
+                ("RAW文件", "*.arw *.cr2 *.nef *.raf *.dng"), ("所有文件", "*.*")])
         if files:
             self.process_files(list(files))
 
     def _select_region_manually(self, image_path):
-        """用 OpenCV 窗口让用户框选区域，返回中心坐标"""
-        img = cv2.imread(image_path)
+        """Canvas 全图选择器：拖拽画正方形，确认后返回中心坐标"""
+        img = self._load_full_image(image_path)
         if img is None:
-            try:
-                import rawpy
-                with rawpy.imread(image_path) as raw:
-                    img = cv2.cvtColor(raw.postprocess(use_camera_wb=True, half_size=False, output_bps=8),
-                                       cv2.COLOR_RGB2BGR)
-            except Exception:
-                messagebox.showerror("错误", "无法读取图片进行手动框选")
-                return None
-
-        h, w = img.shape[:2]
-        scale = min(900 / w, 650 / h)
-        disp = cv2.resize(img, (int(w * scale), int(h * scale)))
-
-        roi = {"x1": -1, "y1": -1, "x2": -1, "y2": -1}
-        win_name = "框选比对区域 — 拖拽鼠标画框，按 ESC 跳过"
-
-        def mouse(event, x, y, flags, param):
-            if event == cv2.EVENT_LBUTTONDOWN:
-                roi["x1"], roi["y1"], roi["x2"], roi["y2"] = x, y, x, y
-            elif event == cv2.EVENT_MOUSEMOVE and roi["x1"] >= 0:
-                cp = disp.copy()
-                cv2.rectangle(cp, (roi["x1"], roi["y1"]), (x, y), (0, 237, 100), 2)
-                cv2.imshow(win_name, cp)
-            elif event == cv2.EVENT_LBUTTONUP:
-                roi["x2"], roi["y2"] = x, y
-                cv2.destroyWindow(win_name)
-
-        cv2.imshow(win_name, disp)
-        cv2.setMouseCallback(win_name, mouse)
-        key = cv2.waitKey(0)
-        cv2.destroyAllWindows()
-
-        if key == 27 or roi["x1"] < 0:  # ESC 或没画
+            messagebox.showerror("错误", "无法读取图片进行框选")
             return None
+        h, w = img.shape[:2]
+        pil_img = PILImage.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
 
-        cx = int(((roi["x1"] + roi["x2"]) / 2) / scale)
-        cy = int(((roi["y1"] + roi["y2"]) / 2) / scale)
-        return (max(200, min(cx, w - 200)), max(200, min(cy, h - 200)))
+        win = tk.Toplevel(self.root)
+        win.title(f"框选比对区域 - {os.path.basename(image_path)}")
+        win.state("zoomed")
+        win.configure(bg=self.BG_DARK)
+        cvs = tk.Canvas(win, bg=self.BG_DARK, highlightthickness=0)
+        cvs.pack(fill="both", expand=True)
+
+        bar = tk.Frame(win, bg=self.BG_DARK)
+        bar.pack(fill="x", padx=10, pady=4)
+        info_var = tk.StringVar(value="拖拽画框（强制正方形） | ESC 取消 | Enter 确认")
+        tk.Label(bar, textvariable=info_var, bg=self.BG_DARK, fg=self.TEXT_SEC,
+                 font=("Microsoft YaHei", 10)).pack(side="left")
+        tk.Button(bar, text="确认选择", command=win.destroy,
+                  bg=self.GREEN, fg="#001e2b", relief="flat", padx=16, pady=4,
+                  font=("Microsoft YaHei", 10, "bold"), cursor="hand2").pack(side="right", padx=4)
+        tk.Button(bar, text="取消", command=lambda: [setattr(win, '_result', None), win.destroy()],
+                  bg=self.DANGER, fg="white", relief="flat", padx=12, pady=4,
+                  font=("Microsoft YaHei", 10)).pack(side="right", padx=4)
+
+        scale = min(cvs_sw := 1200 / w, cvs_sh := 800 / h, 1.0)
+        # use a container-like approach for scale
+        fit_scale = 1.0
+        ox = oy = 0.0
+
+        x1 = y1 = x2 = y2 = -1
+        dragging = False
+        win._result = None
+
+        from PIL import ImageTk as PILImageTk
+
+        def fit():
+            nonlocal fit_scale, ox, oy
+            cw, ch = cvs.winfo_width(), cvs.winfo_height()
+            if cw < 10 or ch < 10:
+                return
+            fit_scale = min(cw / w, ch / h, 1.0)
+            ox = int((cw - w * fit_scale) / 2)
+            oy = int((ch - h * fit_scale) / 2)
+
+        def render():
+            cvs.delete("all")
+            cw, ch = cvs.winfo_width(), cvs.winfo_height()
+            if cw < 10 or ch < 10:
+                return
+            sw, sh = int(w * fit_scale), int(h * fit_scale)
+            if sw < 1 or sh < 1:
+                return
+            rsz = pil_img.resize((sw, sh), PILImage.Resampling.NEAREST)
+            self._ms_photo = PILImageTk.PhotoImage(rsz)
+            cvs.create_image(ox, oy, image=self._ms_photo, anchor="nw")
+            if x1 >= 0:
+                rx1, ry1 = ox + x1 * fit_scale, oy + y1 * fit_scale
+                rx2, ry2 = ox + x2 * fit_scale, oy + y2 * fit_scale
+                cvs.create_rectangle(rx1, ry1, rx2, ry2, outline="#00ed64", width=2)
+                size_px = abs(x2 - x1)
+                info_var.set(f"正方形 {size_px}x{size_px} px | ESC 取消 | Enter 确认")
+
+        def on_press(event):
+            nonlocal dragging, x1, y1, x2, y2
+            x1 = y1 = x2 = y2 = max(0, int((event.x - ox) / fit_scale))
+            dragging = True
+            on_drag(event)
+
+        def on_drag(event):
+            nonlocal x2, y2
+            if not dragging:
+                return
+            rx = max(0, min(w - 1, int((event.x - ox) / fit_scale)))
+            ry = max(0, min(h - 1, int((event.y - oy) / fit_scale)))
+            # 正方形约束：取最大边长
+            side = max(abs(rx - x1), abs(ry - y1))
+            x2 = x1 + side if rx >= x1 else x1 - side
+            y2 = y1 + side if ry >= y1 else y1 - side
+            x2 = max(0, min(w - 1, x2))
+            y2 = max(0, min(h - 1, y2))
+            render()
+
+        def on_release(event):
+            nonlocal dragging
+            dragging = False
+            on_drag(event)
+
+        def on_scroll(event):
+            nonlocal fit_scale
+            zf = 1.1 if event.delta > 0 else 0.9
+            fit_scale = max(0.02, min(fit_scale * zf, 10))
+            render()
+
+        def on_enter(event=None):
+            if x1 >= 0 and abs(x2 - x1) >= 10:
+                cx = (x1 + x2) // 2
+                cy = (y1 + y2) // 2
+                win._result = (cx, cy)
+            win.destroy()
+
+        cvs.bind("<ButtonPress-1>", on_press)
+        cvs.bind("<B1-Motion>", on_drag)
+        cvs.bind("<ButtonRelease-1>", on_release)
+        cvs.bind("<MouseWheel>", on_scroll)
+        win.bind("<Escape>", lambda e: [setattr(win, '_result', None), win.destroy()])
+        win.bind("<Return>", on_enter)
+
+        win.after(200, lambda: [fit(), render()])
+        cvs.wait_window(win)
+        return win._result
 
     def process_files(self, file_paths):
         if not file_paths:
             return
-
         supported = [f for f in file_paths
                      if any(f.lower().endswith(ext) for ext in
                             ['.jpg', '.jpeg', '.png', '.arw', '.cr2', '.nef', '.raf', '.dng'])]
         if not supported:
-            messagebox.showerror("错误", "没有找到支持的图片格式！\n\n支持格式: JPG, PNG, ARW, CR2, NEF, RAF, DNG")
+            messagebox.showerror("错误", "没有找到支持的图片格式！")
             return
-
-        # 手动框选模式
         manual_center = None
         if self.manual_var.get():
-            self.status_label.configure(text="🖱️ 请在弹出窗口框选比对区域...")
+            self.status_label.configure(text="框选比对区域...")
             manual_center = self._select_region_manually(supported[0])
             if manual_center is None:
-                self.status_label.configure(text="⏸️ 已取消手动框选，使用自动检测")
+                self.status_label.configure(text="已取消手动框选，使用自动检测")
             else:
-                self.status_label.configure(text=f"✅ 已选定区域中心 ({manual_center[0]}, {manual_center[1]})")
+                self.status_label.configure(text=f"已选定区域 ({manual_center[0]}, {manual_center[1]})")
 
         self.cancel_flag = False
         self.progress_frame.pack(pady=(10, 0))
         self.progress_bar.pack(pady=(0, 6))
         self.cancel_btn.pack(pady=(0, 6))
         self.progress_label.pack()
-        self.status_label.configure(text=f"⏳ 正在处理 {len(supported)} 张照片...")
+        self.status_label.configure(text=f"正在处理 {len(supported)} 张照片...")
 
         def update_progress(current, total, filename):
             self.progress_bar.set(current / total)
-            display_name = filename if len(filename) <= 40 else filename[:37] + "..."
-            self.progress_label.configure(text=f"处理中: {display_name}")
+            name = filename if len(filename) <= 40 else filename[:37] + "..."
+            self.progress_label.configure(text=f"处理中: {name}")
             self.root.update_idletasks()
 
         def process():
@@ -640,61 +699,58 @@ class ModernGUI:
                     self.root.after(0, lambda: self.on_cancel_done())
                     return
                 self.root.after(0, lambda: self.on_process_complete(results))
-            except Exception as e:
+            except Exception:
                 import traceback
                 self.root.after(0, lambda: self.on_process_error(traceback.format_exc()))
-
         threading.Thread(target=process, daemon=True).start()
 
     def on_cancel(self):
         self.cancel_flag = True
-        self.cancel_btn.configure(state="disabled", text="取消中…")
-        self.status_label.configure(text="⏹️ 正在取消...")
+        self.cancel_btn.configure(state="disabled", text="取消中...")
+        self.status_label.configure(text="正在取消...")
 
     def on_cancel_done(self):
         self.progress_frame.pack_forget()
         self.progress_bar.set(0)
         self.cancel_btn.configure(state="normal", text="取消")
-        self.status_label.configure(text="⏹️ 已取消处理")
+        self.status_label.configure(text="已取消处理")
         self.keep_btn.configure(state="disabled")
 
     def on_process_complete(self, results):
         self.progress_frame.pack_forget()
         self.progress_bar.set(0)
-        self.status_label.configure(text=f"✅ 完成！最清晰: {results[0]['name']}")
+        self.status_label.configure(text=f"完成！最清晰: {results[0]['name']}")
         self.show_report_view(results)
 
     def on_process_error(self, error_msg):
         self.progress_frame.pack_forget()
         self.progress_bar.set(0)
-        self.status_label.configure(text="❌ 处理失败")
+        self.status_label.configure(text="处理失败")
         messagebox.showerror("错误", f"处理过程中出错:\n{error_msg[:500]}")
 
     def on_keep_sharpest_only(self):
-        if not messagebox.askyesno("确认", "确定要将其他照片移到「待删除」文件夹吗？\n\n此操作可手动恢复。"):
+        if not messagebox.askyesno("确认", "确定要将其他照片移到「待删除」文件夹？"):
             return
-
         count = self.picker.keep_sharpest_only()
         if count > 0:
-            self.status_label.configure(text=f"🗑️ 已移动 {count} 张照片到「待删除」文件夹")
+            self.status_label.configure(text=f"已移动 {count} 张照片到「待删除」文件夹")
             self.keep_btn.configure(state="disabled")
-            messagebox.showinfo("完成", f"已移动 {count} 张照片到「待删除」文件夹\n\n如需恢复，可手动从该文件夹移回。")
+            messagebox.showinfo("完成", f"已移动 {count} 张照片到「待删除」文件夹")
 
     def show_about(self):
-        messagebox.showinfo("关于", """清晰度筛选器 v4.1
+        messagebox.showinfo("关于", """SharpnessPicker v5.0
 
 从多张相似照片中自动挑选最清晰的一张
 
-支持格式：JPEG / PNG / RAW (ARW, CR2, NEF, RAF, DNG)
+支持格式：JPEG / PNG / RAW (ARW,CR2,NEF,RAF,DNG)
 
-使用方法：
-1. 拖拽照片到窗口或点击【选择照片文件】
-2. 可选「手动框选比对区域」精确控制对比位置
-3. 默认自动检测焦点（EXIF > 网格采样）
-4. 等待分析完成，查看报告
-5. 点击「仅保留最清晰」自动整理文件
+1. 拖拽或点击选择照片
+2. 可选手动框选比对区域
+3. 自动检测焦点 (ExifTool FocusLocation)
+4. 查看排名报告
+5. 点击仅保留最清晰自动整理
 
-技术：ExifTool 对焦点 + 网格采样 + Laplacian 方差""")
+技术：ExifTool + 网格采样 + Laplacian 方差""")
 
     def show_main_view(self):
         self.report_view.pack_forget()
@@ -706,75 +762,87 @@ class ModernGUI:
         for w in self.report_view.winfo_children():
             w.destroy()
         rv = self.report_view
-        rv.pack(fill="both", expand=True, padx=30, pady=20)
+        rv.pack(fill="both", expand=True, padx=20, pady=12)
 
-        # 缩略图尺寸（Ctrl+滚轮可调）
         thumb_px = [160]
-        title_frame = ctk.CTkFrame(rv, fg_color=self.BG_DARK, corner_radius=0)
-        title_frame.pack(fill="x", pady=(0, 10))
-        ctk.CTkLabel(title_frame, text=f"📸 完整排名 · 共 {len(results)} 张 · Ctrl+滚轮缩放",
-                     font=("Microsoft YaHei", 14), text_color=self.TEXT_PRI).pack(side="left")
-        self.thumb_label = ctk.CTkLabel(title_frame, text=f"{thumb_px[0]}px",
-                                         font=("Microsoft YaHei", 9), text_color=self.TEXT_SEC)
+
+        top = ctk.CTkFrame(rv, fg_color=self.BG_DARK, corner_radius=0)
+        top.pack(fill="x", pady=(0, 6))
+        ctk.CTkLabel(top, text=f"📸 排名 · 共 {len(results)} 张 · 滚轮缩放",
+                     font=("Microsoft YaHei", 12), text_color=self.TEXT_PRI).pack(side="left")
+        self.thumb_label = ctk.CTkLabel(top, text="", font=("Microsoft YaHei", 9), text_color=self.TEXT_SEC)
         self.thumb_label.pack(side="left", padx=10)
 
-        scroll = ctk.CTkScrollableFrame(rv, fg_color=self.BG_DARK, corner_radius=0)
-        scroll.pack(fill="both", expand=True)
+        body = ctk.CTkFrame(rv, fg_color=self.BG_DARK, corner_radius=0)
+        body.pack(fill="both", expand=True)
 
-        def build_grid(px):
-            for w in scroll.winfo_children():
+        def build_grid(*_):
+            for w in body.winfo_children():
                 w.destroy()
-            gf = ctk.CTkFrame(scroll, fg_color=self.BG_DARK, corner_radius=0)
-            gf.pack(fill="x")
+            bw, bh = body.winfo_width(), body.winfo_height()
+            if bw < 20 or bh < 20:
+                return
+            # 根据窗口大小自动算最佳缩略图尺寸
+            cols = max(2, bw // 340)
+            rows = max(1, bh // 280)
+            px = min(300, (bw - 40) // cols, (bh - 40) // rows)
+            px = max(100, px)
+            thumb_px[0] = px
+            self.thumb_label.configure(text=f"{px}px")
+
+            gf = ctk.CTkFrame(body, fg_color=self.BG_DARK, corner_radius=0)
+            gf.place(relx=0.5, rely=0.5, anchor="center")
             for idx, r in enumerate(results):
-                row, col = idx // 3, idx % 3
-                card = ctk.CTkFrame(gf, fg_color=self.CARD_DARK, corner_radius=10)
-                card.grid(row=row, column=col, padx=6, pady=6, sticky="n")
+                row, col = idx // cols, idx % cols
+                if col >= cols:
+                    break
+                card = ctk.CTkFrame(gf, fg_color=self.CARD_DARK, corner_radius=8)
+                card.grid(row=row, column=col, padx=5, pady=5, sticky="n")
                 nc = [self.GREEN, "#a8b3bc", "#cd7f32"][idx] if idx < 3 else self.TEXT_SEC
-                ctk.CTkLabel(card, text=f"#{idx+1}", font=("Microsoft YaHei", 13, "bold"),
-                             text_color=nc).pack(pady=(8, 2))
-                t = self._region_to_ctk(r['region'], px)
-                tl2 = ctk.CTkLabel(card, image=t, text="")
-                tl2.image = t
-                tl2.pack(padx=8)
-                tl2.bind("<Button-1>",
-                         lambda e, p=r['path'], fp=r['focus_point']: self._open_full_image(p, fp, cs))
-                ctk.CTkLabel(card, text=r['name'], font=("Microsoft YaHei", 9),
-                             text_color=self.TEXT_SEC, wraplength=px).pack(pady=(4, 0))
+                ctk.CTkLabel(card, text=f"#{idx+1}", font=("Microsoft YaHei", 11, "bold"),
+                             text_color=nc).pack(pady=(6, 2))
+                t = self._region_to_ctk(r.get('region'), px)
+                tl = ctk.CTkLabel(card, image=t, text="")
+                tl.image = t; tl.pack(padx=6)
+                tl.bind("<Button-1>",
+                        lambda e, p=r['path'], fp=r['focus_point']: self._open_full_image(p, fp, cs))
+                ctk.CTkLabel(card, text=r['name'], font=("Microsoft YaHei", 8),
+                             text_color=self.TEXT_SEC, wraplength=px).pack(pady=(2, 0))
+                ctk.CTkLabel(card, text=f"{r['sharpness']:.1f}",
+                             font=("Microsoft YaHei", 10, "bold"), text_color=self.GREEN).pack()
                 ei = r.get('exif_info', {})
                 loc = ei.get('FocusLocation', '')
-                ctk.CTkLabel(card, text=f"{r['sharpness']:.1f}",
-                             font=("Microsoft YaHei", 12, "bold"), text_color=self.GREEN).pack()
                 if loc:
-                    ctk.CTkLabel(card, text=f"焦点: {loc}", font=("Microsoft YaHei", 8),
+                    ctk.CTkLabel(card, text=f"焦点: {loc}", font=("Microsoft YaHei", 7),
                                  text_color=self.TEXT_MUTED).pack(pady=(0, 4))
 
-        build_grid(thumb_px[0])
-
-        def on_resize(event):
-            if event.state & 0x4:  # Ctrl
-                if event.delta > 0:
-                    thumb_px[0] = min(360, thumb_px[0] + 20)
-                else:
-                    thumb_px[0] = max(80, thumb_px[0] - 20)
-                self.thumb_label.configure(text=f"{thumb_px[0]}px")
-                build_grid(thumb_px[0])
-        scroll.bind("<MouseWheel>", on_resize)
+        def on_scroll_resize(event):
+            delta = 20 if event.delta > 0 else -20
+            thumb_px[0] = max(80, min(360, thumb_px[0] + delta))
+            build_grid()
+        body.bind("<MouseWheel>", on_scroll_resize)
+        body.bind("<Configure>", lambda e: build_grid())
+        build_grid()
 
         br = ctk.CTkFrame(rv, fg_color=self.BG_DARK, corner_radius=0)
-        br.pack(pady=10)
+        br.pack(pady=6)
         ctk.CTkButton(br, text="◀ 返回", command=self.show_main_view,
                       font=("Microsoft YaHei", 10), fg_color="transparent",
                       text_color=self.TEXT_SEC, hover_color=self.CARD_DARK,
                       corner_radius=8, width=80).pack(side="left", padx=5)
         self.keep_btn.pack_forget()
-        self.keep_btn = ctk.CTkButton(br, text="🗑️ 仅保留最清晰",
-                                       command=self.on_keep_sharpest_only,
+        self.keep_btn = ctk.CTkButton(br, text="🗑️ 仅保留最清晰", command=self.on_keep_sharpest_only,
                                        font=("Microsoft YaHei", 12),
                                        fg_color=self.DANGER, text_color="white",
                                        hover_color=self.DANGER_HOVER,
-                                       corner_radius=25, height=42, width=220, state="normal")
+                                       corner_radius=25, height=40, width=220, state="normal")
         self.keep_btn.pack(side="left", padx=5)
+
+        # 清理全局绑定
+        try:
+            self.root.unbind_all("<MouseWheel>")
+        except Exception:
+            pass
 
     def _region_to_ctk(self, region, size):
         if region is None:
@@ -794,7 +862,7 @@ class ModernGUI:
         return cv2.imread(image_path)
 
     def _open_full_image(self, image_path, focus_point, crop_size):
-        """tkinter Canvas 全图预览：缩放拖拽 + 焦点标记"""
+        """Canvas预览：可见区域渲染 + 快捷缩放按钮 + 鼠标中心缩放"""
         img = self._load_full_image(image_path)
         if img is None:
             return
@@ -804,17 +872,30 @@ class ModernGUI:
         fy = max(0, min(fy, h - 1))
         pil_img = PILImage.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
 
-        win = tk.Toplevel(self.root)
+        if self._preview_win and self._preview_win.winfo_exists():
+            self._preview_win.destroy()
+        self._preview_win = tk.Toplevel(self.root)
+        win = self._preview_win
         win.title(f"SharpnessPicker - {os.path.basename(image_path)}")
         win.state("zoomed")
         win.configure(bg=self.BG_DARK)
         cvs = tk.Canvas(win, bg=self.BG_DARK, highlightthickness=0)
         cvs.pack(fill="both", expand=True)
+
         bar = tk.Frame(win, bg=self.BG_DARK)
         bar.pack(fill="x", padx=10, pady=4)
-        zoom_var = tk.StringVar(value="100%")
+        zoom_var = tk.StringVar(value="fit")
         tk.Label(bar, textvariable=zoom_var, bg=self.BG_DARK, fg=self.TEXT_SEC,
                  font=("Microsoft YaHei", 10)).pack(side="left")
+        bf = tk.Frame(bar, bg=self.BG_DARK)
+        bf.pack(side="left", padx=16)
+        for label, tgt in [("整图", "fit"), ("裁切处", "crop")]:
+            b = tk.Button(bf, text=label, bg=self.CARD_DARK, fg=self.TEXT_PRI,
+                          activebackground=self.BORDER_DARK,
+                          relief="flat", padx=10, pady=2,
+                          font=("Microsoft YaHei", 9), cursor="hand2")
+            b.pack(side="left", padx=3)
+            b.bind("<Button-1>", lambda e, t=tgt: set_target(t))
         tk.Label(bar, text="滚轮缩放 | 拖拽平移 | ESC关闭", bg=self.BG_DARK,
                  fg=self.TEXT_MUTED, font=("Microsoft YaHei", 9)).pack(side="right")
 
@@ -825,23 +906,47 @@ class ModernGUI:
 
         from PIL import ImageTk as PILImageTk
 
+        def set_target(tgt):
+            nonlocal scale, ox, oy
+            cw, ch = cvs.winfo_width(), cvs.winfo_height()
+            if cw < 10 or ch < 10:
+                return
+            if tgt == "fit":
+                scale = min(cw / w, ch / h, 1.0)
+                ox = int((cw - w * scale) / 2)
+                oy = int((ch - h * scale) / 2)
+            else:
+                scale = cw / (crop_size * 2.5)
+                ox = int(cw / 2 - fx * scale)
+                oy = int(ch / 2 - fy * scale)
+            render()
+
         def render():
-            nonlocal scale
             cvs.delete("all")
             cw, ch = cvs.winfo_width(), cvs.winfo_height()
             if cw < 10 or ch < 10:
                 return
-            sw, sh = int(w * scale), int(h * scale)
-            if sw < 1 or sh < 1:
+            # 仅渲染可见区域
+            x1 = max(0, int(-ox / scale))
+            y1 = max(0, int(-oy / scale))
+            x2 = min(w, int((-ox + cw) / scale) + 1)
+            y2 = min(h, int((-oy + ch) / scale) + 1)
+            if x2 <= x1 or y2 <= y1:
                 return
-            rsz = pil_img.resize((sw, sh), PILImage.Resampling.LANCZOS)
+            crop = pil_img.crop((x1, y1, x2, y2))
+            dw, dh = int((x2 - x1) * scale), int((y2 - y1) * scale)
+            if dw < 1 or dh < 1:
+                return
+            rsz = crop.resize((dw, dh), PILImage.Resampling.NEAREST)
             self._tk_photo = PILImageTk.PhotoImage(rsz)
-            cvs.create_image(int(ox), int(oy), image=self._tk_photo, anchor="nw")
+            dx = int(x1 * scale + ox)
+            dy = int(y1 * scale + oy)
+            cvs.create_image(dx, dy, image=self._tk_photo, anchor="nw")
             mx = int(fx * scale + ox)
             my = int(fy * scale + oy)
             cvs.create_oval(mx - 8, my - 8, mx + 8, my + 8, outline="#00ed64", width=2)
-            r = int(crop_size * scale)
-            cvs.create_rectangle(mx - r, my - r, mx + r, my + r, outline="#00ed64", width=1)
+            cr = int(crop_size * scale)
+            cvs.create_rectangle(mx - cr, my - cr, mx + cr, my + cr, outline="#00ed64", width=1)
             zoom_var.set(f"{int(scale * 100)}%")
 
         def on_press(event):
@@ -859,9 +964,14 @@ class ModernGUI:
                 dx0, dy0 = event.x, event.y; render()
 
         def on_scroll(event):
-            nonlocal scale
+            nonlocal scale, ox, oy
             zf = 1.15 if event.delta > 0 else 0.87
-            scale = max(0.05, min(scale * zf, 20))
+            ns = max(0.02, min(scale * zf, 30))
+            cx = (event.x - ox) / scale
+            cy = (event.y - oy) / scale
+            ox = event.x - cx * ns
+            oy = event.y - cy * ns
+            scale = ns
             render()
 
         cvs.bind("<ButtonPress-1>", on_press)
@@ -869,7 +979,7 @@ class ModernGUI:
         cvs.bind("<ButtonRelease-1>", on_release)
         cvs.bind("<MouseWheel>", on_scroll)
         win.bind("<Escape>", lambda e: win.destroy())
-        win.after(200, render)
+        win.after(200, lambda: set_target("fit"))
         win.focus_force()
 
     def run(self):
