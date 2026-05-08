@@ -2,9 +2,7 @@ import os
 import sys
 import cv2
 import numpy as np
-import webbrowser
 from pathlib import Path
-from datetime import datetime
 import shutil
 from tkinter import filedialog, messagebox
 import tkinter as tk
@@ -24,77 +22,44 @@ except ImportError:
 class RawSharpnessPicker:
     def __init__(self):
         self.results = []
+        self._rgb_cache = (None, None)
         
-    def _get_focus_point(self, image_path, manual_center=None, grid_step=400, sample_size=150):
-        """获取对焦点：手动 > ExifTool FocusLocation > 网格采样"""
-        if manual_center is not None:
-            return manual_center
-
-        fp = self._exiftool_focus(image_path)
-        if fp is not None:
-            return fp
-
-        return self._grid_search_sharpest(image_path, grid_step, sample_size)
-
-    def _exiftool_focus(self, image_path):
-        """用 ExifTool 读取 FocusLocation 字段（像素坐标）"""
-        try:
-            import subprocess, json, tempfile
-            exif = r'C:\Users\WarpSpeed10\AppData\Local\Programs\ExifTool\ExifTool.exe'
-            if not os.path.exists(exif):
-                return None
-            # 拷贝到临时路径避免 Unicode/LongPath 问题
-            sfx = Path(image_path).suffix
-            with tempfile.NamedTemporaryFile(suffix=sfx, delete=False) as tmp:
-                tmp_path = tmp.name
-            shutil.copy2(image_path, tmp_path)
-            r = subprocess.run([exif, '-json', tmp_path], capture_output=True, text=True, timeout=30)
-            os.unlink(tmp_path)
-            d = json.loads(r.stdout)[0]
-            fl = d.get('FocusLocation')
-            if fl and isinstance(fl, str):
-                parts = fl.strip().split()
-                if len(parts) >= 4:
-                    # Sony A7C2: raw_w, raw_h, focus_x, focus_y
-                    rw, rh, fx, fy = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
-                    if 0 < fx < rw and 0 < fy < rh:
-                        return (fx, fy)
-                    if 0 < fy < rw and 0 < fx < rh:
-                        return (fy, fx)
-            return None
-        except Exception:
-            return None
-
-    def _try_read_focus_point(self, image_path):
-        """读取焦点元数据（ExifTool + exifread，供报告参考）"""
-        result = {}
+    def _run_exiftool(self, image_path):
+        """调一次 ExifTool 返回全量 JSON（避免重复调用）"""
         try:
             import subprocess, json
             exif = r'C:\Users\WarpSpeed10\AppData\Local\Programs\ExifTool\ExifTool.exe'
-            if os.path.exists(exif):
-                r = subprocess.run([exif, '-json', image_path], capture_output=True, text=True, timeout=30)
-                d = json.loads(r.stdout)[0]
-                for k in ['FocusLocation', 'FocusFrameSize', 'AFPointSelected']:
-                    if k in d:
-                        result[k] = d[k]
+            if not os.path.exists(exif):
+                return None
+            r = subprocess.run([exif, '-json', image_path], capture_output=True, text=True, timeout=30)
+            return json.loads(r.stdout)[0]
         except Exception:
-            pass
-        try:
-            import exifread
-            with open(image_path, 'rb') as f:
-                tags = exifread.process_file(f, details=True)
-            img_w, img_h = self._get_exif_dimensions(tags)
-            for tn, lb in [('MakerNote Tag 0x2037', 'Tag2037'),
-                            ('MakerNote Tag 0x202A', 'Tag202A')]:
-                t = tags.get(tn)
-                if t and len(t.values) >= 6:
-                    x = t.values[0] + t.values[1] * 256
-                    y = t.values[2] + t.values[3] * 256
-                    if 0 < x < img_w * 2 and 0 < y < img_h * 2:
-                        result[lb] = (x, y)
-        except Exception:
-            pass
-        return result if result else None
+            return None
+
+    def _exiftool_focus(self, image_path, et_data=None):
+        d = et_data if et_data is not None else self._run_exiftool(image_path)
+        if d is None:
+            return None
+        fl = d.get('FocusLocation')
+        if fl and isinstance(fl, str):
+            parts = fl.strip().split()
+            if len(parts) >= 4:
+                rw, rh, fx, fy = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
+                if 0 < fx < rw and 0 < fy < rh:
+                    return (fx, fy)
+                if 0 < fy < rw and 0 < fx < rh:
+                    return (fy, fx)
+        return None
+
+    def _exiftool_meta(self, image_path, et_data=None):
+        d = et_data if et_data is not None else self._run_exiftool(image_path)
+        result = {}
+        if d is None:
+            return result
+        for k in ['FocusLocation', 'FocusFrameSize', 'AFPointSelected']:
+            if k in d:
+                result[k] = d[k]
+        return result
 
     def _get_exif_dimensions(self, tags):
         """从 EXIF 获取图像尺寸"""
@@ -104,26 +69,23 @@ class RawSharpnessPicker:
             return (size_tag.values[0], size_tag.values[1])
         return (6000, 4000)
 
-    def _grid_search_sharpest(self, image_path, grid_step=400, sample_size=150):
-        """网格采样：去噪后均匀采样，找到最清晰的区域中心"""
+    def _load_rgb(self, image_path, as_bgr=False):
         ext = Path(image_path).suffix.lower()
-
         if ext in ['.arw', '.raf', '.cr2', '.cr3', '.nef', '.dng'] and RAWPY_AVAILABLE:
             with rawpy.imread(image_path) as raw:
                 rgb = raw.postprocess(use_camera_wb=True, half_size=False, output_bps=8)
         else:
-            rgb = cv2.imread(image_path)
-            if rgb is None:
-                raise ValueError(f"无法读取图像: {image_path}")
-            rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
+            rgb = cv2.cvtColor(cv2.imread(image_path), cv2.COLOR_BGR2RGB)
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR) if as_bgr else rgb
 
-        # 轻度去噪：减弱噪点对 Laplacian 评分的干扰
+    def _grid_search_sharpest(self, image_path=None, grid_step=400, sample_size=150, rgb=None):
+        """网格采样（接受预加载 rgb 避免重复解码）"""
+        if rgb is None:
+            rgb = self._load_rgb(image_path)
         rgb = cv2.bilateralFilter(rgb, d=5, sigmaColor=20, sigmaSpace=20)
-
         h, w = rgb.shape[:2]
         best_score = -1
         best_center = (w // 2, h // 2)
-
         half = sample_size // 2
         for y in range(half, h - half, grid_step):
             for x in range(half, w - half, grid_step):
@@ -132,40 +94,26 @@ class RawSharpnessPicker:
                 if score > best_score:
                     best_score = score
                     best_center = (x, y)
-
         return best_center
-    
-    def extract_focus_region(self, image_path, focus_point, size=400):
-        """提取对焦点周围区域"""
+
+    def extract_focus_region(self, image_path=None, focus_point=None, size=400, rgb=None):
+        """提取对焦点周围区域（预加载 rgb 避免重复解码）"""
         try:
-            ext = Path(image_path).suffix.lower()
-            
-            if ext in ['.arw', '.raf', '.cr2', '.cr3', '.nef', '.dng'] and RAWPY_AVAILABLE:
-                with rawpy.imread(image_path) as raw:
-                    rgb = raw.postprocess(use_camera_wb=True, half_size=False, output_bps=8)
-            else:
-                rgb = cv2.imread(image_path)
-                if rgb is None:
-                    return None
-                rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
-            
+            if rgb is None:
+                rgb = self._load_rgb(image_path)
             h, w = rgb.shape[:2]
             x, y = focus_point
             x = max(0, min(x, w-1))
             y = max(0, min(y, h-1))
-            
             left = max(0, x - size//2)
             right = min(w, x + size//2)
             top = max(0, y - size//2)
             bottom = min(h, y + size//2)
-            
             region = rgb[top:bottom, left:right]
-            
             if region.shape[0] < size or region.shape[1] < size:
                 padded = np.zeros((size, size, 3), dtype=np.uint8)
                 padded[:region.shape[0], :region.shape[1]] = region
                 region = padded
-            
             return region
         except Exception as e:
             print(f"提取区域失败 {image_path}: {e}")
@@ -176,159 +124,45 @@ class RawSharpnessPicker:
         if image_region is None:
             return 0
         gray = cv2.cvtColor(image_region, cv2.COLOR_RGB2GRAY)
-        denoised = cv2.bilateralFilter(gray, d=3, sigmaColor=15, sigmaSpace=15)
-        laplacian = cv2.Laplacian(denoised, cv2.CV_64F)
-        return float(laplacian.var())
+        return float(cv2.Laplacian(gray, cv2.CV_64F).var())
     
+    def _process_one(self, file_path, manual_center, crop_size):
+        et = self._run_exiftool(file_path)
+        focus_point = manual_center if manual_center else self._exiftool_focus(file_path, et_data=et)
+        need_grid = (focus_point is None)
+        rgb = self._load_rgb(file_path) if need_grid else None
+        if need_grid:
+            focus_point = self._grid_search_sharpest(file_path, rgb=rgb)
+        # 缓存 rgb 供预览复用
+        if rgb is not None:
+            self._rgb_cache = (file_path, rgb)
+        exif_info = self._exiftool_meta(file_path, et_data=et)
+        region = self.extract_focus_region(file_path, focus_point, size=crop_size, rgb=rgb)
+        sharpness = self.calculate_sharpness(region)
+        return {
+            'path': file_path, 'name': os.path.basename(file_path),
+            'focus_point': focus_point, 'exif_info': exif_info,
+            'sharpness': sharpness, 'region': region
+        }
+
     def process_files(self, file_paths, progress_callback=None, manual_center=None, cancel_flag=None, crop_size=400):
-        """处理多个文件（每张图独立读取对焦点，裁剪评分排序）"""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
         self.results = []
-
-        for i, file_path in enumerate(file_paths):
-            if cancel_flag and cancel_flag():
-                break
-            if progress_callback:
-                progress_callback(i, len(file_paths), os.path.basename(file_path))
-
-            focus_point = self._get_focus_point(file_path, manual_center=manual_center)
-            exif_info = self._try_read_focus_point(file_path)
-            region = self.extract_focus_region(file_path, focus_point, size=crop_size)
-            sharpness = self.calculate_sharpness(region)
-
-            self.results.append({
-                'path': file_path,
-                'name': os.path.basename(file_path),
-                'focus_point': focus_point,
-                'exif_info': exif_info or {},
-                'sharpness': sharpness,
-                'region': region
-            })
-
+        if not file_paths:
+            return self.results
+        n = len(file_paths); done = [0]
+        with ThreadPoolExecutor(max_workers=min(4, n)) as ex:
+            futs = {ex.submit(self._process_one, p, manual_center, crop_size): p for p in file_paths}
+            for fut in as_completed(futs):
+                if cancel_flag and cancel_flag():
+                    ex.shutdown(wait=False, cancel_futures=True); break
+                r = fut.result()
+                self.results.append(r); done[0] += 1
+                if progress_callback:
+                    progress_callback(done[0], n, r['name'])
         self.results.sort(key=lambda x: x['sharpness'], reverse=True)
         return self.results
     
-    def generate_html_report(self, output_dir, focus_mode="auto"):
-        """生成HTML报告 - MongoDB深色主题"""
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        report_dir = os.path.join(output_dir, f"sharpness_report_{timestamp}")
-        os.makedirs(report_dir, exist_ok=True)
-
-        crops_dir = os.path.join(report_dir, "crops")
-        os.makedirs(crops_dir, exist_ok=True)
-
-        crop_files = []
-        for i, result in enumerate(self.results):
-            large = cv2.resize(result['region'], (800, 800), interpolation=cv2.INTER_NEAREST)
-            crop_name = f"{i+1:02d}_{Path(result['name']).stem}_focus.jpg"
-            crop_path = os.path.join(crops_dir, crop_name)
-            _, buf = cv2.imencode('.jpg', cv2.cvtColor(large, cv2.COLOR_RGB2BGR))
-            with open(crop_path, 'wb') as f:
-                f.write(buf.tobytes())
-            crop_files.append(crop_path)
-
-        focus_label = "手动框选" if focus_mode == "manual" else "自动检测(网格采样)"
-
-        html = f"""<!DOCTYPE html>
-<html><head><meta charset="UTF-8"><title>清晰度筛选报告</title>
-<style>
-* {{ margin:0; padding:0; box-sizing:border-box; }}
-body {{ font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;
-       background:#121214; padding:40px 20px; color:#e8e8ea; }}
-.container {{ max-width:1400px; margin:0 auto; }}
-
-.champion {{ background:#1a1a1e; border-radius:16px; padding:30px; margin-bottom:40px;
-             border:1px solid #2a2a2e; }}
-.champion-badge {{ display:inline-block; background:#00ed64; color:#121214;
-                  padding:6px 16px; border-radius:20px; font-size:13px; font-weight:700;
-                  letter-spacing:0.5px; margin-bottom:20px; }}
-.champion-preview {{ margin-top:20px; }}
-.champion-preview img {{ width:100%; max-width:800px; border-radius:12px;
-                         display:block; margin:0 auto; }}
-.champion-info {{ margin-top:20px; text-align:center; }}
-.champion-name {{ font-size:20px; font-weight:600; color:#e8e8ea; margin-bottom:6px; }}
-.champion-score {{ font-size:17px; color:#00ed64; font-weight:600; }}
-.champion-focus {{ font-size:12px; color:#88889a; margin-top:4px; }}
-
-.ranking-section {{ background:#1a1a1e; border-radius:16px; padding:30px; border:1px solid #2a2a2e; }}
-.ranking-section h2 {{ font-size:20px; margin-bottom:24px; color:#e8e8ea; font-weight:500; }}
-.ranking-grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(300px,1fr)); gap:20px; }}
-
-.ranking-card {{ background:#121214; border-radius:12px; padding:18px; border:1px solid #2a2a2e;
-                 transition:transform .15s; }}
-.ranking-card:hover {{ transform:translateY(-3px); }}
-
-.rank-number {{ display:inline-block; width:32px; height:32px; background:#2a2a2e;
-               border-radius:8px; text-align:center; line-height:32px; font-weight:700;
-               font-size:14px; color:#88889a; margin-bottom:12px; }}
-.rank-1 {{ background:#00ed64 !important; color:#121214 !important; }}
-.rank-2 {{ background:#88889a !important; color:#121214 !important; }}
-.rank-3 {{ background:#cd7f32 !important; color:#fff !important; }}
-
-.ranking-card img {{ width:100%; aspect-ratio:1/1; object-fit:cover; border-radius:10px;
-                     margin-bottom:12px; background:#2a2a2e; }}
-.ranking-card .filename {{ font-size:13px; font-weight:500; color:#e8e8ea; margin-bottom:6px;
-                           word-break:break-all; }}
-.ranking-card .score {{ font-size:14px; font-weight:600; color:#00ed64; }}
-.ranking-card .sp {{ font-size:11px; color:#88889a; margin-top:3px; }}
-
-.info-box {{ background:#1a1a1e; border-radius:12px; padding:18px; margin-top:24px;
-             font-size:12px; color:#88889a; border-left:3px solid #00ed64; }}
-.info-box strong {{ color:#e8e8ea; }}
-@media (max-width:768px) {{ .ranking-grid {{ grid-template-columns:1fr; }} body {{ padding:20px 15px; }} }}
-</style></head><body>
-<div class="container">
-<div class="champion">
-<div class="champion-badge">🏆 冠军 · 最清晰照片</div>
-<div class="champion-preview"><img src="crops/{os.path.basename(crop_files[0])}" alt="冠军"></div>
-<div class="champion-info">
-<div class="champion-name">{self.results[0]['name']}</div>
-<div class="champion-score">清晰度 {self.results[0]['sharpness']:.1f}</div>
-<div class="champion-focus">裁剪中心 ({self.results[0]['focus_point'][0]}, {self.results[0]['focus_point'][1]})</div>"""
-
-        if self.results[0].get('exif_info'):
-            ei = self.results[0]['exif_info']
-            for k in ['FocusLocation', 'FocusFrameSize']:
-                if k in ei:
-                    html += f'<div class="champion-focus">{k}: {ei[k]}</div>'
-
-        html += """</div></div>
-
-<div class="ranking-section">
-<h2>📸 完整排名 · 共 """ + str(len(self.results)) + """ 张</h2>
-<div class="ranking-grid">"""
-
-        for i, r in enumerate(self.results):
-            rc = "rank-1" if i==0 else ("rank-2" if i==1 else ("rank-3" if i==2 else ""))
-            html += f"""
-<div class="ranking-card">
-<div class="rank-number {rc}">#{i+1}</div>
-<img src="crops/{os.path.basename(crop_files[i])}" alt="{r['name']}">
-<div class="filename">{r['name']}</div>
-<div class="score">清晰度 {r['sharpness']:.1f}</div>
-<div class="sp">网格 ({r['focus_point'][0]}, {r['focus_point'][1]})</div>"""
-            if r.get('exif_info'):
-                ei = r['exif_info']
-                for k in ['FocusLocation', 'FocusFrameSize']:
-                    if k in ei:
-                        html += f"""<div class="sp">{k}: {ei[k]}</div>"""
-            html += "</div>"
-
-        html += f"""
-</div>
-<div class="info-box">
-<strong>📖 说明</strong><br>
-• 每张照片显示比对区域的 400×400 像素截图（已放大）<br>
-• 清晰度基于 Laplacian 方差，数值越高边缘越锐利<br>
-• 裁剪中心 = 网格采样坐标（最清晰区域）；EXIF 值来自相机 Tag 0x2037（取景器坐标参考，非像素坐标）<br>
-• 背景 #001e2b · 配色 MongoDB 设计系统<br>
-• {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-</div></div></div></body></html>"""
-
-        report_path = os.path.join(report_dir, "report.html")
-        with open(report_path, 'w', encoding='utf-8') as f:
-            f.write(html)
-        return report_path
-
     def keep_sharpest_only(self):
         """将非最清晰的照片移到待删除文件夹"""
         if not self.results:
@@ -435,6 +269,14 @@ class ModernGUI:
         self.drop_inner.config(bg=self.CARD_DARK)
         return event.action
 
+    def on_dnd_enter_full(self, event):
+        self.dnd_overlay.configure(bg=self.GREEN)
+        return event.action
+
+    def on_dnd_leave_full(self, event):
+        self.dnd_overlay.configure(bg=self.BG_DARK)
+        return event.action
+
     # ── 界面构建 ──
     def create_widgets(self):
         F = ("Microsoft YaHei", 11)
@@ -455,23 +297,21 @@ class ModernGUI:
         ctk.CTkLabel(center, text="SharpnessPicker", font=("Microsoft YaHei", 22, "bold"),
                      text_color=self.TEXT_PRI).pack()
         ctk.CTkLabel(center, text="从多张相似照片中自动挑选最清晰的一张",
-                     font=("Microsoft YaHei", 10), text_color=self.TEXT_SEC).pack(pady=(2, 16))
+                     font=("Microsoft YaHei", 11), text_color=self.TEXT_SEC).pack(pady=(2, 12))
 
         # 拖拽区
         drop = ctk.CTkFrame(center, fg_color=self.CARD_DARK, corner_radius=10, border_width=1,
                             border_color=self.BORDER_DARK)
-        drop.pack(fill="x", pady=(0, 14))
-        drop.configure(height=120)
-        drop.pack_propagate(False)
+        drop.pack(fill="x", ipady=40, pady=(0, 10))
         self.drop_frame = tk.Frame(drop, bg=self.CARD_DARK, highlightthickness=0)
-        self.drop_frame.place(relx=0.5, rely=0.5, anchor="center")
+        self.drop_frame.place(relx=0, rely=0, relwidth=1, relheight=1)
         self.drop_inner = tk.Frame(self.drop_frame, bg=self.CARD_DARK)
-        self.drop_inner.pack()
+        self.drop_inner.place(relx=0.5, rely=0.5, anchor="center")
         tk.Label(self.drop_inner, text="📸", font=("Segoe UI", 28),
-                 bg=self.CARD_DARK, fg=self.TEXT_MUTED).pack(pady=(0, 2))
+                 bg=self.CARD_DARK, fg=self.TEXT_MUTED).pack(pady=(0, 4))
         tk.Label(self.drop_inner, text="拖拽照片到此处  或  点击下方按钮选择",
-                 font=("Microsoft YaHei", 11), bg=self.CARD_DARK, fg=self.TEXT_SEC).pack()
-        tk.Label(self.drop_inner, text="JPG / PNG / RAW",
+                 font=("Microsoft YaHei", 12), bg=self.CARD_DARK, fg=self.TEXT_SEC).pack()
+        tk.Label(self.drop_inner, text="JPG / PNG / RAW (ARW · CR2 · NEF · RAF · DNG)",
                  font=("Microsoft YaHei", 8), bg=self.CARD_DARK, fg=self.TEXT_MUTED).pack(pady=(4, 0))
         if self._dnd_ok:
             self.drop_frame.drop_target_register(DND_FILES)
@@ -479,29 +319,27 @@ class ModernGUI:
             self.drop_frame.dnd_bind("<<DropEnter>>", self.on_drag_enter)
             self.drop_frame.dnd_bind("<<DropLeave>>", self.on_drag_leave)
 
-        # 裁切滑条
         sf = ctk.CTkFrame(center, fg_color=self.BG_DARK, corner_radius=0)
-        sf.pack(fill="x", pady=(0, 8))
-        ctk.CTkLabel(sf, text="裁切区域", font=F, text_color=self.TEXT_SEC).pack(side="left", padx=(0, 10))
-        self.crop_slider = ctk.CTkSlider(sf, from_=100, to=1000, variable=self.crop_size,
-                                          width=160, button_color=self.GREEN, progress_color=self.GREEN)
-        self.crop_slider.pack(side="left", padx=(0, 10))
-        self.crop_label = ctk.CTkLabel(sf, text="400x400", font=F, text_color=self.TEXT_PRI, width=55)
+        sf.pack(fill="x", pady=(0, 6))
+        ctk.CTkLabel(sf, text="裁切区域", font=F, text_color=self.TEXT_SEC).pack(side="left", padx=(0, 6))
+        self.crop_slider = ctk.CTkSlider(sf, from_=50, to=2000, variable=self.crop_size,
+                                          width=220, button_color=self.GREEN, progress_color=self.GREEN)
+        self.crop_slider.pack(side="left", padx=(0, 8))
+        self.crop_label = ctk.CTkLabel(sf, text="400x400", font=F, text_color=self.TEXT_PRI, width=50)
         self.crop_label.pack(side="left")
         self.crop_size.trace_add("write", lambda *a: self.crop_label.configure(
             text=f"{self.crop_size.get()}x{self.crop_size.get()}"))
-
         self.manual_var = ctk.BooleanVar(value=False)
-        ctk.CTkSwitch(center, text="手动框选比对区域", variable=self.manual_var,
-                      font=("Microsoft YaHei", 10), progress_color=self.GREEN,
-                      button_color=self.GREEN, button_hover_color=self.GREEN_HOVER).pack(pady=(0, 12))
+        ctk.CTkSwitch(sf, text="手动框选", variable=self.manual_var,
+                      font=("Microsoft YaHei", 11), progress_color=self.GREEN,
+                      button_color=self.GREEN, button_hover_color=self.GREEN_HOVER).pack(side="right")
 
         self.select_btn = ctk.CTkButton(center, text="📁 选择照片文件", command=self.select_files,
                                          font=("Microsoft YaHei", 13),
                                          fg_color=self.GREEN, text_color="#001e2b",
                                          hover_color=self.GREEN_HOVER,
                                          corner_radius=25, height=42, width=240)
-        self.select_btn.pack(pady=(0, 8))
+        self.select_btn.pack(pady=(0, 6))
         self.keep_btn = ctk.CTkButton(center, text="🗑️ 仅保留最清晰", command=self.on_keep_sharpest_only,
                                        font=("Microsoft YaHei", 13),
                                        fg_color=self.DANGER, text_color="white",
@@ -516,21 +354,21 @@ class ModernGUI:
                                                 fg_color=self.BORDER_DARK, progress_color=self.GREEN)
         self.progress_bar.set(0)
         self.progress_label = ctk.CTkLabel(self.progress_frame, text="",
-                                           font=("Microsoft YaHei", 9), text_color=self.TEXT_SEC)
+                                           font=("Microsoft YaHei", 10), text_color=self.TEXT_SEC)
         self.cancel_btn = ctk.CTkButton(self.progress_frame, text="✕ 取消处理", command=self.on_cancel,
-                                         font=("Microsoft YaHei", 10),
+                                         font=("Microsoft YaHei", 11),
                                          fg_color=self.DANGER, text_color="white",
                                          hover_color=self.DANGER_HOVER,
-                                         corner_radius=8, width=90, height=30)
+                                         corner_radius=25, width=110, height=36)
 
         bottom = ctk.CTkFrame(main, fg_color=self.BG_DARK, corner_radius=0)
         bottom.pack(side="bottom", fill="x")
         ctk.CTkButton(bottom, text="关于", command=self.show_about,
-                      font=("Microsoft YaHei", 9), fg_color="transparent",
+                      font=("Microsoft YaHei", 10), fg_color="transparent",
                       text_color=self.TEXT_MUTED, hover_color=self.CARD_DARK,
                       corner_radius=8, width=60, height=28).pack(side="right")
         self.status_label = ctk.CTkLabel(bottom, text="✅ 就绪",
-                                         font=("Microsoft YaHei", 10), text_color=self.TEXT_SEC)
+                                         font=("Microsoft YaHei", 11), text_color=self.TEXT_SEC)
         self.status_label.pack(side="left")
 
     def select_files(self):
@@ -544,8 +382,8 @@ class ModernGUI:
             self.process_files(list(files))
 
     def _select_region_manually(self, image_path):
-        """Canvas 全图选择器：拖拽画正方形，确认后返回中心坐标"""
-        img = self._load_full_image(image_path)
+        """Canvas 全图选择器：从鼠标按下点出发，强制正方形"""
+        img = self.picker._load_rgb(image_path, as_bgr=True)
         if img is None:
             messagebox.showerror("错误", "无法读取图片进行框选")
             return None
@@ -561,23 +399,24 @@ class ModernGUI:
 
         bar = tk.Frame(win, bg=self.BG_DARK)
         bar.pack(fill="x", padx=10, pady=4)
-        info_var = tk.StringVar(value="拖拽画框（强制正方形） | ESC 取消 | Enter 确认")
+        info_var = tk.StringVar(value="从图面按住鼠标画出正方形框选区域")
         tk.Label(bar, textvariable=info_var, bg=self.BG_DARK, fg=self.TEXT_SEC,
                  font=("Microsoft YaHei", 10)).pack(side="left")
-        tk.Button(bar, text="确认选择", command=win.destroy,
-                  bg=self.GREEN, fg="#001e2b", relief="flat", padx=16, pady=4,
-                  font=("Microsoft YaHei", 10, "bold"), cursor="hand2").pack(side="right", padx=4)
-        tk.Button(bar, text="取消", command=lambda: [setattr(win, '_result', None), win.destroy()],
-                  bg=self.DANGER, fg="white", relief="flat", padx=12, pady=4,
-                  font=("Microsoft YaHei", 10)).pack(side="right", padx=4)
+        ctk.CTkButton(bar, text="确认", command=lambda: on_enter(),
+                      fg_color=self.GREEN, text_color="#001e2b",
+                      hover_color=self.GREEN_HOVER,
+                      font=("Microsoft YaHei", 10, "bold"),
+                      corner_radius=8, width=65, height=30).pack(side="right", padx=4)
+        ctk.CTkButton(bar, text="取消",
+                      command=lambda: [setattr(win, '_result', None), win.destroy()],
+                      fg_color=self.DANGER, text_color="white",
+                      hover_color=self.DANGER_HOVER,
+                      font=("Microsoft YaHei", 10),
+                      corner_radius=8, width=65, height=30).pack(side="right", padx=4)
 
-        scale = min(cvs_sw := 1200 / w, cvs_sh := 800 / h, 1.0)
-        # use a container-like approach for scale
         fit_scale = 1.0
-        ox = oy = 0.0
-
-        x1 = y1 = x2 = y2 = -1
-        dragging = False
+        ox = oy = 0
+        sx = sy = ex = ey = -1
         win._result = None
 
         from PIL import ImageTk as PILImageTk
@@ -591,48 +430,48 @@ class ModernGUI:
             ox = int((cw - w * fit_scale) / 2)
             oy = int((ch - h * fit_scale) / 2)
 
+        def to_img(cx, cy):
+            ix = max(0, min(w - 1, int((cx - ox) / fit_scale)))
+            iy = max(0, min(h - 1, int((cy - oy) / fit_scale)))
+            return ix, iy
+
         def render():
             cvs.delete("all")
-            cw, ch = cvs.winfo_width(), cvs.winfo_height()
-            if cw < 10 or ch < 10:
-                return
             sw, sh = int(w * fit_scale), int(h * fit_scale)
-            if sw < 1 or sh < 1:
-                return
-            rsz = pil_img.resize((sw, sh), PILImage.Resampling.NEAREST)
-            self._ms_photo = PILImageTk.PhotoImage(rsz)
-            cvs.create_image(ox, oy, image=self._ms_photo, anchor="nw")
-            if x1 >= 0:
-                rx1, ry1 = ox + x1 * fit_scale, oy + y1 * fit_scale
-                rx2, ry2 = ox + x2 * fit_scale, oy + y2 * fit_scale
+            if sw > 0 and sh > 0:
+                rsz = pil_img.resize((sw, sh), PILImage.Resampling.NEAREST)
+                self._ms_photo = PILImageTk.PhotoImage(rsz)
+                cvs.create_image(ox, oy, image=self._ms_photo, anchor="nw")
+            if sx >= 0 and ex >= 0:
+                rx1, ry1 = ox + sx * fit_scale, oy + sy * fit_scale
+                rx2, ry2 = ox + ex * fit_scale, oy + ey * fit_scale
                 cvs.create_rectangle(rx1, ry1, rx2, ry2, outline="#00ed64", width=2)
-                size_px = abs(x2 - x1)
-                info_var.set(f"正方形 {size_px}x{size_px} px | ESC 取消 | Enter 确认")
+                size_px = max(abs(ex - sx), abs(ey - sy))
+                info_var.set(f"正方形 {size_px}×{size_px} px | ESC 取消 | 点击确认")
 
         def on_press(event):
-            nonlocal dragging, x1, y1, x2, y2
-            x1 = y1 = x2 = y2 = max(0, int((event.x - ox) / fit_scale))
-            dragging = True
-            on_drag(event)
-
-        def on_drag(event):
-            nonlocal x2, y2
-            if not dragging:
-                return
-            rx = max(0, min(w - 1, int((event.x - ox) / fit_scale)))
-            ry = max(0, min(h - 1, int((event.y - oy) / fit_scale)))
-            # 正方形约束：取最大边长
-            side = max(abs(rx - x1), abs(ry - y1))
-            x2 = x1 + side if rx >= x1 else x1 - side
-            y2 = y1 + side if ry >= y1 else y1 - side
-            x2 = max(0, min(w - 1, x2))
-            y2 = max(0, min(h - 1, y2))
+            nonlocal sx, sy, ex, ey
+            sx, sy = to_img(event.x, event.y)
+            ex, ey = sx, sy
             render()
 
-        def on_release(event):
-            nonlocal dragging
-            dragging = False
-            on_drag(event)
+        def on_drag(event):
+            nonlocal ex, ey
+            ex, ey = to_img(event.x, event.y)
+            # 正方形：边长 = max(dx, dy)，保持方向
+            dx = ex - sx
+            dy = ey - sy
+            side = max(abs(dx), abs(dy))
+            ex = sx + side if dx >= 0 else sx - side
+            ey = sy + side if dy >= 0 else sy - side
+            if ex < 0 or ex >= w or ey < 0 or ey >= h:
+                limit = min(w - 1 - sx if dx >= 0 else sx, h - 1 - sy if dy >= 0 else sy)
+                side = min(side, limit)
+                ex = sx + side if dx >= 0 else sx - side
+                ey = sy + side if dy >= 0 else sy - side
+            ex = max(0, min(w - 1, ex))
+            ey = max(0, min(h - 1, ey))
+            render()
 
         def on_scroll(event):
             nonlocal fit_scale
@@ -640,19 +479,20 @@ class ModernGUI:
             fit_scale = max(0.02, min(fit_scale * zf, 10))
             render()
 
-        def on_enter(event=None):
-            if x1 >= 0 and abs(x2 - x1) >= 10:
-                cx = (x1 + x2) // 2
-                cy = (y1 + y2) // 2
-                win._result = (cx, cy)
+        def on_enter():
+            if sx >= 0 and max(abs(ex - sx), abs(ey - sy)) >= 10:
+                cx = (sx + ex) // 2
+                cy = (sy + ey) // 2
+                side = max(abs(ex - sx), abs(ey - sy))
+                win._result = (cx, cy, side)
             win.destroy()
 
         cvs.bind("<ButtonPress-1>", on_press)
         cvs.bind("<B1-Motion>", on_drag)
-        cvs.bind("<ButtonRelease-1>", on_release)
+        cvs.bind("<ButtonRelease-1>", lambda e: None)
         cvs.bind("<MouseWheel>", on_scroll)
         win.bind("<Escape>", lambda e: [setattr(win, '_result', None), win.destroy()])
-        win.bind("<Return>", on_enter)
+        win.bind("<Return>", lambda e: on_enter())
 
         win.after(200, lambda: [fit(), render()])
         cvs.wait_window(win)
@@ -668,13 +508,18 @@ class ModernGUI:
             messagebox.showerror("错误", "没有找到支持的图片格式！")
             return
         manual_center = None
+        crop_override = self.crop_size.get()
         if self.manual_var.get():
             self.status_label.configure(text="框选比对区域...")
-            manual_center = self._select_region_manually(supported[0])
-            if manual_center is None:
+            result = self._select_region_manually(supported[0])
+            if result is None:
                 self.status_label.configure(text="已取消手动框选，使用自动检测")
             else:
-                self.status_label.configure(text=f"已选定区域 ({manual_center[0]}, {manual_center[1]})")
+                manual_center = (result[0], result[1])
+                if len(result) >= 3 and result[2] >= 20:
+                    crop_override = result[2]
+                    self.crop_size.set(crop_override)
+                self.status_label.configure(text=f"已选定区域 {crop_override}x{crop_override}")
 
         self.cancel_flag = False
         self.progress_frame.pack(pady=(10, 0))
@@ -694,7 +539,7 @@ class ModernGUI:
                 results = self.picker.process_files(supported, update_progress,
                                                      manual_center=manual_center,
                                                      cancel_flag=lambda: self.cancel_flag,
-                                                     crop_size=self.crop_size.get())
+                                                     crop_size=crop_override)
                 if self.cancel_flag:
                     self.root.after(0, lambda: self.on_cancel_done())
                     return
@@ -755,94 +600,153 @@ class ModernGUI:
     def show_main_view(self):
         self.report_view.pack_forget()
         self.main_view.pack(fill="both", expand=True)
+        try:
+            self.root.unbind_all("<Control-MouseWheel>")
+        except Exception:
+            pass
 
     def show_report_view(self, results):
+        """内置排名视图 - Ctrl+滚轮切列数，普通滚轮上下滚动"""
         cs = self.crop_size.get()
         self.main_view.pack_forget()
         for w in self.report_view.winfo_children():
             w.destroy()
         rv = self.report_view
-        rv.pack(fill="both", expand=True, padx=20, pady=12)
+        rv.pack(fill="both", expand=True, padx=4, pady=2)
 
-        thumb_px = [160]
+        n = len(results)
+        import PIL.ImageTk as PILImageTk
 
+        zoom_cols = [0]
+        _resize_timer = [None]
+        _cooldown = [False]
+        _cooldown_timer = [None]
+
+        def auto_cols():
+            w = body.winfo_width()
+            if w < 500: return 1
+            if w < 800: return 2
+            if w < 1200: return 3
+            if w < 1700: return 4
+            return 5
+
+        def get_layout():
+            c = zoom_cols[0] if zoom_cols[0] > 0 else auto_cols()
+            return c, (n + c - 1) // c
+
+        def calc_px(cols):
+            bw = body.winfo_width()
+            if bw < 20:
+                return 200
+            return max(100, (bw - (cols - 1) * 2) // cols - 6)
+
+        # ── 底部按钮 ──
+        br = ctk.CTkFrame(rv, fg_color=self.BG_DARK, corner_radius=0)
+        br.pack(fill="x", side="bottom", pady=(2, 0))
+        btn_frame = ctk.CTkFrame(br, fg_color="transparent", corner_radius=0)
+        btn_frame.pack(anchor="center")
+        ctk.CTkButton(btn_frame, text="◀ 返回", command=self.show_main_view,
+                      font=("Microsoft YaHei", 11), fg_color="transparent",
+                      text_color=self.TEXT_SEC, hover_color=self.CARD_DARK,
+                      corner_radius=8, width=85, height=30).pack(side="left", padx=3)
+        self.keep_btn.pack_forget()
+        self.keep_btn = ctk.CTkButton(btn_frame, text="🗑️ 仅保留最清晰",
+                                       command=self.on_keep_sharpest_only,
+                                       font=("Microsoft YaHei", 13),
+                                       fg_color=self.DANGER, text_color="white",
+                                       hover_color=self.DANGER_HOVER,
+                                       corner_radius=25, height=42, width=240, state="normal")
+        self.keep_btn.pack(side="left", padx=3)
+
+        # ── 顶栏 ──
         top = ctk.CTkFrame(rv, fg_color=self.BG_DARK, corner_radius=0)
-        top.pack(fill="x", pady=(0, 6))
-        ctk.CTkLabel(top, text=f"📸 排名 · 共 {len(results)} 张 · 滚轮缩放",
-                     font=("Microsoft YaHei", 12), text_color=self.TEXT_PRI).pack(side="left")
-        self.thumb_label = ctk.CTkLabel(top, text="", font=("Microsoft YaHei", 9), text_color=self.TEXT_SEC)
-        self.thumb_label.pack(side="left", padx=10)
+        top.pack(fill="x", pady=(0, 2))
+        top_lbl = ctk.CTkLabel(top, text="", font=("Microsoft YaHei", 10), text_color=self.TEXT_PRI)
+        top_lbl.pack(side="left", padx=2)
 
-        body = ctk.CTkFrame(rv, fg_color=self.BG_DARK, corner_radius=0)
+        # ── 可滚动中间区域 ──
+        scroll = ctk.CTkScrollableFrame(rv, fg_color=self.BG_DARK, corner_radius=0)
+        scroll.pack(fill="both", expand=True)
+        body = ctk.CTkFrame(scroll, fg_color=self.BG_DARK, corner_radius=0)
         body.pack(fill="both", expand=True)
 
         def build_grid(*_):
+            cols, rows = get_layout()
+            px = calc_px(cols)
+
+            top_lbl.configure(
+                text=f"📸 排名 · {n} 张 · {cols}列{rows}行 · 冠军: {results[0]['name']} · "
+                     f"清晰度 {results[0]['sharpness']:.1f} · Ctrl+滚轮切列数")
+
             for w in body.winfo_children():
                 w.destroy()
-            bw, bh = body.winfo_width(), body.winfo_height()
-            if bw < 20 or bh < 20:
-                return
-            # 根据窗口大小自动算最佳缩略图尺寸
-            cols = max(2, bw // 340)
-            rows = max(1, bh // 280)
-            px = min(300, (bw - 40) // cols, (bh - 40) // rows)
-            px = max(100, px)
-            thumb_px[0] = px
-            self.thumb_label.configure(text=f"{px}px")
 
             gf = ctk.CTkFrame(body, fg_color=self.BG_DARK, corner_radius=0)
-            gf.place(relx=0.5, rely=0.5, anchor="center")
+            gf.pack(fill="x")
+            for i in range(cols):
+                gf.grid_columnconfigure(i, weight=1, uniform="col")
+
             for idx, r in enumerate(results):
                 row, col = idx // cols, idx % cols
-                if col >= cols:
-                    break
-                card = ctk.CTkFrame(gf, fg_color=self.CARD_DARK, corner_radius=8)
-                card.grid(row=row, column=col, padx=5, pady=5, sticky="n")
+                card = ctk.CTkFrame(gf, fg_color=self.CARD_DARK, corner_radius=6)
+                card.grid(row=row, column=col, padx=1, pady=1, sticky="nsew")
+
                 nc = [self.GREEN, "#a8b3bc", "#cd7f32"][idx] if idx < 3 else self.TEXT_SEC
                 ctk.CTkLabel(card, text=f"#{idx+1}", font=("Microsoft YaHei", 11, "bold"),
-                             text_color=nc).pack(pady=(6, 2))
-                t = self._region_to_ctk(r.get('region'), px)
-                tl = ctk.CTkLabel(card, image=t, text="")
-                tl.image = t; tl.pack(padx=6)
-                tl.bind("<Button-1>",
+                             text_color=nc).pack(pady=(2, 0))
+
+                rt = r.get('region')
+                arr = cv2.resize(rt, (px, px)) if rt is not None and rt.shape[:2] != (px, px) else (
+                    np.zeros((px, px, 3), dtype=np.uint8) if rt is None else rt)
+                pi = PILImage.fromarray(arr)
+                ptk = PILImageTk.PhotoImage(pi)
+                il = tk.Label(card, image=ptk, bg=self.CARD_DARK, bd=0)
+                il.image = ptk
+                il.pack(padx=2, pady=1)
+                il.bind("<Button-1>",
                         lambda e, p=r['path'], fp=r['focus_point']: self._open_full_image(p, fp, cs))
-                ctk.CTkLabel(card, text=r['name'], font=("Microsoft YaHei", 8),
-                             text_color=self.TEXT_SEC, wraplength=px).pack(pady=(2, 0))
+
+                ctk.CTkLabel(card, text=r['name'], font=("Microsoft YaHei", 10),
+                             text_color=self.TEXT_SEC, wraplength=px-10).pack()
                 ctk.CTkLabel(card, text=f"{r['sharpness']:.1f}",
-                             font=("Microsoft YaHei", 10, "bold"), text_color=self.GREEN).pack()
+                             font=("Microsoft YaHei", 11, "bold"), text_color=self.GREEN).pack()
                 ei = r.get('exif_info', {})
                 loc = ei.get('FocusLocation', '')
-                if loc:
-                    ctk.CTkLabel(card, text=f"焦点: {loc}", font=("Microsoft YaHei", 7),
-                                 text_color=self.TEXT_MUTED).pack(pady=(0, 4))
+                if loc and isinstance(loc, str):
+                    parts = loc.strip().split()
+                    loc_str = f"焦点 ({parts[2]},{parts[3]})" if len(parts) >= 4 else f"焦点 {loc}"
+                else:
+                    loc_str = f"网格 ({r['focus_point'][0]},{r['focus_point'][1]})"
+                ctk.CTkLabel(card, text=loc_str, font=("Microsoft YaHei", 9),
+                             text_color=self.TEXT_MUTED).pack(pady=(0, 3))
 
-        def on_scroll_resize(event):
-            delta = 20 if event.delta > 0 else -20
-            thumb_px[0] = max(80, min(360, thumb_px[0] + delta))
+            # 禁止 Configure 在短时间内触发重建，防止闪烁
+            _cooldown[0] = True
+            if _cooldown_timer[0] is not None:
+                body.after_cancel(_cooldown_timer[0])
+            _cooldown_timer[0] = body.after(300, lambda: _cooldown.__setitem__(0, False))
+
+        def apply_zoom(delta_cols):
+            if zoom_cols[0] == 0:
+                zoom_cols[0] = auto_cols()
+            zoom_cols[0] = max(1, min(10, zoom_cols[0] + delta_cols))
             build_grid()
-        body.bind("<MouseWheel>", on_scroll_resize)
-        body.bind("<Configure>", lambda e: build_grid())
+
+        def on_zoom(event):
+            apply_zoom(-1 if event.delta > 0 else 1)
+
+        def on_configure(event):
+            if _cooldown[0]:
+                return
+            if zoom_cols[0] != 0:
+                return
+            if _resize_timer[0] is not None:
+                body.after_cancel(_resize_timer[0])
+            _resize_timer[0] = body.after(150, build_grid)
+
+        body.bind("<Configure>", on_configure, add="+")
+        self.root.bind_all("<Control-MouseWheel>", on_zoom, add="+")
         build_grid()
-
-        br = ctk.CTkFrame(rv, fg_color=self.BG_DARK, corner_radius=0)
-        br.pack(pady=6)
-        ctk.CTkButton(br, text="◀ 返回", command=self.show_main_view,
-                      font=("Microsoft YaHei", 10), fg_color="transparent",
-                      text_color=self.TEXT_SEC, hover_color=self.CARD_DARK,
-                      corner_radius=8, width=80).pack(side="left", padx=5)
-        self.keep_btn.pack_forget()
-        self.keep_btn = ctk.CTkButton(br, text="🗑️ 仅保留最清晰", command=self.on_keep_sharpest_only,
-                                       font=("Microsoft YaHei", 12),
-                                       fg_color=self.DANGER, text_color="white",
-                                       hover_color=self.DANGER_HOVER,
-                                       corner_radius=25, height=40, width=220, state="normal")
-        self.keep_btn.pack(side="left", padx=5)
-
-        # 清理全局绑定
-        try:
-            self.root.unbind_all("<MouseWheel>")
-        except Exception:
-            pass
 
     def _region_to_ctk(self, region, size):
         if region is None:
@@ -852,18 +756,13 @@ class ModernGUI:
             arr = cv2.resize(region, (size, size)) if h != size or w != size else region
         return ctk.CTkImage(PILImage.fromarray(arr), size=(size, size))
 
-    def _load_full_image(self, image_path):
-        ext = Path(image_path).suffix.lower()
-        if ext in ['.arw', '.raf', '.cr2', '.cr3', '.nef', '.dng'] and RAWPY_AVAILABLE:
-            import rawpy
-            with rawpy.imread(image_path) as raw:
-                return cv2.cvtColor(raw.postprocess(use_camera_wb=True, half_size=False, output_bps=8),
-                                    cv2.COLOR_RGB2BGR)
-        return cv2.imread(image_path)
-
     def _open_full_image(self, image_path, focus_point, crop_size):
-        """Canvas预览：可见区域渲染 + 快捷缩放按钮 + 鼠标中心缩放"""
-        img = self._load_full_image(image_path)
+        """Canvas预览：优先用缓存避免重复解码"""
+        cp, cprgb = self.picker._rgb_cache
+        if cp == image_path and cprgb is not None:
+            img = cv2.cvtColor(cprgb, cv2.COLOR_RGB2BGR)
+        else:
+            img = self.picker._load_rgb(image_path, as_bgr=True)
         if img is None:
             return
         h, w = img.shape[:2]
@@ -887,15 +786,14 @@ class ModernGUI:
         zoom_var = tk.StringVar(value="fit")
         tk.Label(bar, textvariable=zoom_var, bg=self.BG_DARK, fg=self.TEXT_SEC,
                  font=("Microsoft YaHei", 10)).pack(side="left")
-        bf = tk.Frame(bar, bg=self.BG_DARK)
+        bf = ctk.CTkFrame(bar, fg_color="transparent", corner_radius=0)
         bf.pack(side="left", padx=16)
         for label, tgt in [("整图", "fit"), ("裁切处", "crop")]:
-            b = tk.Button(bf, text=label, bg=self.CARD_DARK, fg=self.TEXT_PRI,
-                          activebackground=self.BORDER_DARK,
-                          relief="flat", padx=10, pady=2,
-                          font=("Microsoft YaHei", 9), cursor="hand2")
-            b.pack(side="left", padx=3)
-            b.bind("<Button-1>", lambda e, t=tgt: set_target(t))
+            ctk.CTkButton(bf, text=label, fg_color=self.CARD_DARK, text_color=self.TEXT_PRI,
+                          hover_color=self.BORDER_DARK,
+                          font=("Microsoft YaHei", 10),
+                          corner_radius=8, width=75, height=28,
+                          command=lambda t=tgt: set_target(t)).pack(side="left", padx=3)
         tk.Label(bar, text="滚轮缩放 | 拖拽平移 | ESC关闭", bg=self.BG_DARK,
                  fg=self.TEXT_MUTED, font=("Microsoft YaHei", 9)).pack(side="right")
 
@@ -945,7 +843,7 @@ class ModernGUI:
             mx = int(fx * scale + ox)
             my = int(fy * scale + oy)
             cvs.create_oval(mx - 8, my - 8, mx + 8, my + 8, outline="#00ed64", width=2)
-            cr = int(crop_size * scale)
+            cr = int(crop_size * scale / 2)
             cvs.create_rectangle(mx - cr, my - cr, mx + cr, my + cr, outline="#00ed64", width=1)
             zoom_var.set(f"{int(scale * 100)}%")
 

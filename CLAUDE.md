@@ -40,13 +40,13 @@ Windows 桌面工具，从同一场景拍摄的多张照片中自动挑选最清
 - `extract_focus_region()` — 裁剪对焦点周围 400×400px 区域
 - `calculate_sharpness()` — Laplacian 方差计算，值越大越清晰
 - `process_files()` — 批量处理，每张图独立读取对焦点，裁剪同尺寸区域评分排序
-- `generate_html_report()` — 生成 HTML 报告
 - `keep_sharpest_only()` — 将除第一名外的照片移动到 `待删除` 文件夹
 
 ### ModernGUI（CustomTkinter 界面层）
 - 基于 CustomTkinter，使用 MongoDB 设计系统色彩（绿色主色调 #00ed64）
-- 按钮选择照片文件 → 后台线程处理 + 进度条 → 完成后弹出 HTML 报告
-- 不支持拖拽（装饰性拖拽区仅作视觉提示）
+- 按钮选择照片文件 → 后台线程处理 + 进度条 → 完成后在内置视图中展示排名
+- `show_report_view()` — 内置排名视图，用 CustomTkinter 组件渲染网格，支持 Ctrl+滚轮缩放和窗口自适应
+- 支持拖拽照片到窗口
 
 ## 关键依赖
 
@@ -60,11 +60,18 @@ Windows 桌面工具，从同一场景拍摄的多张照片中自动挑选最清
 | customtkinter | 现代化 GUI（基于 tkinter 的扩展） |
 | pyinstaller | 打包 EXE（开发依赖） |
 
+## 完成前必做
+
+- **语法检查**：每次修改 `picker.py` 后必须运行 `python -c "import py_compile; py_compile.compile('picker.py', doraise=True)"` 确认无语法错误
+- **导入检查**：如果用到了原有方法里的局部 import（如 `import PIL.ImageTk as PILImageTk`），重写时不能遗漏
+- **实际运行**：修改 GUI 代码后应提醒用户实际运行 `python picker.py` 测试，而不是只看代码
+- **不要声称完成**：除非已验证语法通过 + 无遗漏的 import 或变量引用
+
 ## 常见修改点
 
 - **界面样式** — `ModernGUI.create_widgets()`，使用 CustomTkinter 组件
 - **MongoDB 色彩** — `ModernGUI` 类开头的颜色常量（GREEN, INK, BG 等）
 - **清晰度算法** — `RawSharpnessPicker.calculate_sharpness()`
-- **报告模板** — `RawSharpnessPicker.generate_html_report()` 中的 HTML 字符串
+- **GUI 内置排名视图** — `ModernGUI.show_report_view()` 用 CustomTkinter 在窗口内渲染排名网格（Ctrl+滚轮缩放）。**这是用户实际看到的排名界面。**
 - **新相机对焦点支持** — `RawSharpnessPicker._try_read_focus_point()` 添加新品牌的 EXIF 标签解析
 - **网格采样参数** — `RawSharpnessPicker._grid_search_sharpest()` 的 grid_step 和 sample_size
