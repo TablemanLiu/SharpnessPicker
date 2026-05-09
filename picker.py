@@ -129,16 +129,25 @@ class RawSharpnessPicker:
             return None
     
     def calculate_sharpness(self, image_region):
-        """Laplacian 方差计算清晰度（numpy 实现，与 OpenCV 等价）"""
+        """阈值化 Laplacian 方差。
+        噪声产生均匀的弱 Laplacian 响应，真正边缘产生局部强响应。
+        只统计超过 mean+std 阈值的像素，排除噪声干扰。"""
         if image_region is None:
             return 0
         f = image_region.astype(np.float64)
         gray = 0.2989 * f[:, :, 0] + 0.5870 * f[:, :, 1] + 0.1140 * f[:, :, 2]
+
         lap = np.zeros_like(gray)
         lap[1:-1, 1:-1] = (gray[:-2, 1:-1] + gray[2:, 1:-1] +
                             gray[1:-1, :-2] + gray[1:-1, 2:] -
                             4 * gray[1:-1, 1:-1])
-        return float(lap.var())
+
+        lap_abs = np.abs(lap[1:-1, 1:-1])
+        threshold = lap_abs.mean() + lap_abs.std()
+        strong = lap_abs[lap_abs >= threshold]
+        if len(strong) < 20:
+            return 0.0
+        return float(strong.var())
     
     def _process_one(self, file_path, manual_center, crop_size):
         et = self._run_exiftool(file_path)
