@@ -1,6 +1,5 @@
 import os
 import sys
-import cv2
 import numpy as np
 from pathlib import Path
 import shutil
@@ -78,13 +77,6 @@ class RawSharpnessPicker:
                 result[k] = d[k]
         return result
 
-    def _get_exif_dimensions(self, tags):
-        """从 EXIF 获取图像尺寸"""
-        # 优先使用索尼标签 0xB02B (宽, 高)
-        size_tag = tags.get('MakerNote Tag 0xB02B')
-        if size_tag is not None and len(size_tag.values) >= 2:
-            return (size_tag.values[0], size_tag.values[1])
-        return (6000, 4000)
 
     def _load_rgb(self, image_path, as_bgr=False):
         ext = Path(image_path).suffix.lower()
@@ -92,14 +84,14 @@ class RawSharpnessPicker:
             with rawpy.imread(image_path) as raw:
                 rgb = raw.postprocess(use_camera_wb=True, half_size=False, output_bps=8)
         else:
-            rgb = cv2.cvtColor(cv2.imread(image_path), cv2.COLOR_BGR2RGB)
-        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR) if as_bgr else rgb
+            pil = PILImage.open(image_path).convert('RGB')
+            rgb = np.array(pil)
+        return rgb[:, :, ::-1].copy() if as_bgr else rgb
 
     def _grid_search_sharpest(self, image_path=None, grid_step=400, sample_size=150, rgb=None):
         """网格采样（接受预加载 rgb 避免重复解码）"""
         if rgb is None:
             rgb = self._load_rgb(image_path)
-        rgb = cv2.bilateralFilter(rgb, d=5, sigmaColor=20, sigmaSpace=20)
         h, w = rgb.shape[:2]
         best_score = -1
         best_center = (w // 2, h // 2)
@@ -137,11 +129,16 @@ class RawSharpnessPicker:
             return None
     
     def calculate_sharpness(self, image_region):
-        """计算清晰度（先轻度去噪再 Laplacian）"""
+        """Laplacian 方差计算清晰度（numpy 实现，与 OpenCV 等价）"""
         if image_region is None:
             return 0
-        gray = cv2.cvtColor(image_region, cv2.COLOR_RGB2GRAY)
-        return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        f = image_region.astype(np.float64)
+        gray = 0.2989 * f[:, :, 0] + 0.5870 * f[:, :, 1] + 0.1140 * f[:, :, 2]
+        lap = np.zeros_like(gray)
+        lap[1:-1, 1:-1] = (gray[:-2, 1:-1] + gray[2:, 1:-1] +
+                            gray[1:-1, :-2] + gray[1:-1, 2:] -
+                            4 * gray[1:-1, 1:-1])
+        return float(lap.var())
     
     def _process_one(self, file_path, manual_center, crop_size):
         et = self._run_exiftool(file_path)
@@ -404,7 +401,7 @@ class ModernGUI:
             messagebox.showerror("错误", "无法读取图片进行框选")
             return None
         h, w = img.shape[:2]
-        pil_img = PILImage.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+        pil_img = PILImage.fromarray(img[:, :, ::-1])
 
         win = tk.Toplevel(self.root)
         win.title(f"框选比对区域 - {os.path.basename(image_path)}")
@@ -714,7 +711,7 @@ class ModernGUI:
                              text_color=nc).pack(pady=(2, 0))
 
                 rt = r.get('region')
-                arr = cv2.resize(rt, (px, px)) if rt is not None and rt.shape[:2] != (px, px) else (
+                arr = np.array(PILImage.fromarray(rt).resize((px, px), PILImage.Resampling.NEAREST)) if rt is not None and rt.shape[:2] != (px, px) else (
                     np.zeros((px, px, 3), dtype=np.uint8) if rt is None else rt)
                 pi = PILImage.fromarray(arr)
                 ptk = PILImageTk.PhotoImage(pi)
@@ -771,14 +768,14 @@ class ModernGUI:
             arr = np.zeros((size, size, 3), dtype=np.uint8)
         else:
             h, w = region.shape[:2]
-            arr = cv2.resize(region, (size, size)) if h != size or w != size else region
+            arr = np.array(PILImage.fromarray(region).resize((size, size), PILImage.Resampling.NEAREST)) if h != size or w != size else region
         return ctk.CTkImage(PILImage.fromarray(arr), size=(size, size))
 
     def _open_full_image(self, image_path, focus_point, crop_size):
         """Canvas预览：优先用缓存避免重复解码"""
         cp, cprgb = self.picker._rgb_cache
         if cp == image_path and cprgb is not None:
-            img = cv2.cvtColor(cprgb, cv2.COLOR_RGB2BGR)
+            img = cprgb[:, :, ::-1].copy()
         else:
             img = self.picker._load_rgb(image_path, as_bgr=True)
         if img is None:
@@ -787,7 +784,7 @@ class ModernGUI:
         fx, fy = int(focus_point[0]), int(focus_point[1])
         fx = max(0, min(fx, w - 1))
         fy = max(0, min(fy, h - 1))
-        pil_img = PILImage.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+        pil_img = PILImage.fromarray(img[:, :, ::-1])
 
         if self._preview_win and self._preview_win.winfo_exists():
             self._preview_win.destroy()

@@ -5,25 +5,25 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## 运行与开发
 
 ```bash
-# 安装依赖
-pip install opencv-python numpy rawpy pillow exifread customtkinter
+# 安装依赖（已移除 opencv，用 pillow+numpy 替代）
+pip install numpy rawpy pillow exifread customtkinter tkinterdnd2
 
 # 运行程序
 python picker.py
 
-# 打包成独立 EXE
+# 打包成独立 EXE（需 ExifTool 在 PATH 或放在 EXE 同目录）
 pip install pyinstaller
 pyinstaller --onefile --windowed --name SharpnessPicker picker.py
 ```
 
-打包后的 EXE 在 `dist/SharpnessPicker.exe`，可直接双击运行，无需 Python 环境。
+打包后的 EXE 在 `dist/SharpnessPicker.exe`。EXE 体积约 **35-50 MB**（对比原来 120-150 MB）。
 
 ### 打包注意事项
 - `--onefile` 生成单个 EXE，首次启动稍慢（自解压）
 - `--windowed` 禁止控制台窗口（纯 GUI 模式）
 - 如需自定义图标：`--icon=icon.ico`
-- 打包前确认所有依赖已安装，PyInstaller 会自动收集
-- 如果打包后运行报错，尝试加 `--collect-all customtkinter`
+- `--collect-all customtkinter` 和 `--collect-all rawpy` 可解决打包后运行报错
+- **ExifTool**：不是 Python 包，需单独下载 `exiftool.exe` 放到 EXE 同目录，或在系统 PATH 中。程序会自动搜索 PATH → 常见安装路径。找不到则回退到网格采样
 
 ## 项目概述
 
@@ -52,12 +52,13 @@ Windows 桌面工具，从同一场景拍摄的多张照片中自动挑选最清
 
 | 库 | 用途 |
 |---|---|
-| opencv-python | 图像读取、Laplacian 计算、resize |
-| numpy | 数组操作 |
-| rawpy | RAW 文件解码（ARW/CR2/NEF/RAF/DNG） |
-| pillow | 图片预览备用 |
-| exifread | EXIF 解析，读取索尼对焦点（Tag 0x202A） |
+| pillow | 图像读取（替代了 opencv imread） |
+| numpy | 数组操作、Laplacian 方差计算（手写 3×3 核，替代了 opencv Laplacian） |
+| rawpy | RAW 文件解码（ARW/CR2/NEF/RAF/DNG），可选 |
+| exifread | EXIF 解析，读取索尼对焦点 |
 | customtkinter | 现代化 GUI（基于 tkinter 的扩展） |
+| tkinterdnd2 | 拖拽文件到窗口 |
+| ExifTool（外部 .exe） | 索尼 MakerNote 对焦点解析（可选，找不到则用网格采样兜底） |
 | pyinstaller | 打包 EXE（开发依赖） |
 
 ## 完成前必做
@@ -71,7 +72,7 @@ Windows 桌面工具，从同一场景拍摄的多张照片中自动挑选最清
 
 - **界面样式** — `ModernGUI.create_widgets()`，使用 CustomTkinter 组件
 - **MongoDB 色彩** — `ModernGUI` 类开头的颜色常量（GREEN, INK, BG 等）
-- **清晰度算法** — `RawSharpnessPicker.calculate_sharpness()`
+- **清晰度算法** — `RawSharpnessPicker.calculate_sharpness()`（numpy 手写 Laplacian 3×3 核，非 OpenCV）
 - **GUI 内置排名视图** — `ModernGUI.show_report_view()` 用 CustomTkinter 在窗口内渲染排名网格（Ctrl+滚轮缩放）。**这是用户实际看到的排名界面。**
 - **新相机对焦点支持** — `RawSharpnessPicker._try_read_focus_point()` 添加新品牌的 EXIF 标签解析
 - **网格采样参数** — `RawSharpnessPicker._grid_search_sharpest()` 的 grid_step 和 sample_size
