@@ -647,7 +647,7 @@ class ModernGUI:
         _cooldown_timer = [None]
 
         def auto_cols():
-            w = body.winfo_width()
+            w = max(body.winfo_width(), self.root.winfo_width() - 30)
             if w < 500: return 1
             if w < 800: return 2
             if w < 1200: return 3
