@@ -24,18 +24,35 @@ class RawSharpnessPicker:
         self.results = []
         self._rgb_cache = (None, None)
         
+    def _find_exiftool(self):
+        """自动搜索 ExifTool 可执行文件"""
+        import shutil
+        found = shutil.which('exiftool') or shutil.which('exiftool.exe')
+        if found and os.path.exists(found):
+            return found
+        candidates = [
+            os.path.expandvars(r'%LOCALAPPDATA%\Programs\ExifTool\ExifTool.exe'),
+            os.path.expandvars(r'%ProgramFiles%\ExifTool\ExifTool.exe'),
+            os.path.expandvars(r'%ProgramFiles(x86)%\ExifTool\ExifTool.exe'),
+            r'C:\Program Files\ExifTool\ExifTool.exe',
+            r'C:\Program Files (x86)\ExifTool\ExifTool.exe',
+        ]
+        for p in candidates:
+            if os.path.exists(p):
+                return p
+        return None
+
     def _run_exiftool(self, image_path):
         """调一次 ExifTool 返回全量 JSON（避免重复调用）"""
         try:
             import subprocess, json
-            exif = r'C:\Users\WarpSpeed10\AppData\Local\Programs\ExifTool\ExifTool.exe'
-            if not os.path.exists(exif):
+            exif = self._find_exiftool()
+            if not exif:
                 return None
             r = subprocess.run([exif, '-json', image_path], capture_output=True, text=True, timeout=30)
             return json.loads(r.stdout)[0]
         except Exception:
             return None
-
     def _exiftool_focus(self, image_path, et_data=None):
         d = et_data if et_data is not None else self._run_exiftool(image_path)
         if d is None:
@@ -217,9 +234,8 @@ class ModernGUI:
         except Exception:
             self._dnd_ok = False
 
-        self.manual_region_mode = False
         self.manual_center = None
-        self.cancel_flag = False
+        self._cancel_event = threading.Event()
         self.crop_size = tk.IntVar(value=400)
         self._preview_win = None
 
@@ -521,7 +537,7 @@ class ModernGUI:
                     self.crop_size.set(crop_override)
                 self.status_label.configure(text=f"已选定区域 {crop_override}x{crop_override}")
 
-        self.cancel_flag = False
+        self._cancel_event.clear()
         self.progress_frame.pack(pady=(10, 0))
         self.progress_bar.pack(pady=(0, 6))
         self.cancel_btn.pack(pady=(0, 6))
@@ -529,18 +545,20 @@ class ModernGUI:
         self.status_label.configure(text=f"正在处理 {len(supported)} 张照片...")
 
         def update_progress(current, total, filename):
-            self.progress_bar.set(current / total)
-            name = filename if len(filename) <= 40 else filename[:37] + "..."
-            self.progress_label.configure(text=f"处理中: {name}")
-            self.root.update_idletasks()
+            # 从工作线程编组回主线程，避免线程不安全的 GUI 操作
+            self.root.after(0, lambda c=current, t=total, f=filename: (
+                self.progress_bar.set(c / t),
+                self.progress_label.configure(
+                    text=f"处理中: {f if len(f) <= 40 else f[:37] + '...'}")
+            ))
 
         def process():
             try:
                 results = self.picker.process_files(supported, update_progress,
                                                      manual_center=manual_center,
-                                                     cancel_flag=lambda: self.cancel_flag,
+                                                     cancel_flag=self._cancel_event.is_set,
                                                      crop_size=crop_override)
-                if self.cancel_flag:
+                if self._cancel_event.is_set():
                     self.root.after(0, lambda: self.on_cancel_done())
                     return
                 self.root.after(0, lambda: self.on_process_complete(results))
@@ -550,7 +568,7 @@ class ModernGUI:
         threading.Thread(target=process, daemon=True).start()
 
     def on_cancel(self):
-        self.cancel_flag = True
+        self._cancel_event.set()
         self.cancel_btn.configure(state="disabled", text="取消中...")
         self.status_label.configure(text="正在取消...")
 
