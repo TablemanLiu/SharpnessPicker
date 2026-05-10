@@ -556,6 +556,8 @@ class RankingCard(CardWidget):
 
     def _on_context_menu(self, pos):
         menu = RoundMenu(parent=self)
+
+        
         path = self.result.get('path', '')
         if path:
             menu.addAction(Action(FI.FOLDER, "在资源管理器中定位"))
@@ -1677,7 +1679,8 @@ def main():
 
     app = QApplication(sys.argv)
     app.setStyleSheet("""
-        QComboBox QAbstractItemView { background: palette(window); border: none; outline: none; }
+        QComboBox QAbstractItemView { border: none; background: palette(base); outline: none; }
+        RoundMenu, RoundMenu QMenu { border: none; background: transparent; }
         QScrollBar:vertical { width: 8px; background: transparent; border: none; margin: 0; }
         QScrollBar::handle:vertical { background: #3a3a3e; border-radius: 4px; min-height: 30px; }
         QScrollBar::handle:vertical:hover { background: #5a5a5e; }
