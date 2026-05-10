@@ -7,7 +7,7 @@ from PIL import Image as PILImage
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QStackedWidget, QFrame, QLabel, QFileDialog, QPushButton,
-    QGraphicsView, QGraphicsScene, QDialog, QScrollArea
+    QGraphicsView, QGraphicsScene, QDialog, QScrollArea, QComboBox
 )
 from PySide6.QtCore import (
     Qt, Signal, QThread, QTimer, QMimeData, QPoint, QSize, QRect
@@ -194,6 +194,7 @@ class BatchInfo:
         self.crop_size = crop_size
         self.manual_center = None
         self.status = "pending"  # pending / processing / done / error
+        self.thumbnail = None
         self.results = []
         self.picker = RawSharpnessPicker()
         self.timestamp = time.time()
@@ -214,15 +215,29 @@ class BatchInfo:
     def _on_done(self, results, callback):
         self.results = results; self.status = "done"
         self._worker = None
+        if results and results[0].get('region') is not None:
+            rt = results[0]['region']
+            arr = np.array(PILImage.fromarray(rt).resize((100, 100), PILImage.Resampling.NEAREST))
+            h, w, c = arr.shape
+            self.thumbnail = QPixmap.fromImage(
+                QImage(arr.data, w, h, w * 3, QImage.Format_RGB888).copy())
+        else:
+            self.thumbnail = None
         callback(self.id, results)
         app = QApplication.instance()
         if app and app.property('notify_enabled') == True:
             try:
-                import winsound
-                idx = app.property('notify_sound_idx') or 0
-                aliases = ["SystemDefault", "SystemAsterisk", "SystemExclamation",
-                           "SystemHand", "SystemQuestion", "SystemStart"]
-                winsound.PlaySound(aliases[idx], winsound.SND_ALIAS | winsound.SND_ASYNC)
+                path = app.property('notify_sound_path')
+                if path and os.path.exists(path):
+                    from PySide6.QtMultimedia import QSoundEffect
+                    from PySide6.QtCore import QUrl
+                    eff = QSoundEffect()
+                    eff.setSource(QUrl.fromLocalFile(path))
+                    eff.setVolume(0.5)
+                    eff.play()
+                else:
+                    import winsound
+                    winsound.PlaySound("SystemDefault", winsound.SND_ALIAS | winsound.SND_ASYNC)
             except Exception:
                 QApplication.beep()
 
@@ -233,9 +248,6 @@ class BatchInfo:
 
     def cancel(self):
         self._cancel.set()
-        if self._worker:
-            self._worker.quit(); self._worker.wait(2000)
-            self._worker = None
 
 
 class BatchManager:
@@ -418,7 +430,7 @@ class RankingPage(QWidget):
         
         layout = QVBoxLayout(self); layout.setContentsMargins(24, 16, 24, 16); layout.setSpacing(12)
         bar = QHBoxLayout()
-        self.top_lbl = SubtitleLabel("📸 排名"); bar.addWidget(self.top_lbl); bar.addStretch()
+        self.top_lbl = TitleLabel("📸 排名"); bar.addWidget(self.top_lbl); bar.addStretch()
         self.keep_btn = QPushButton("🗑️ 仅保留最清晰")
         self.keep_btn.clicked.connect(self.keepRequested.emit)
         self.keep_btn.setStyleSheet("""
@@ -432,11 +444,20 @@ class RankingPage(QWidget):
         bar.addWidget(self.keep_btn); layout.addLayout(bar)
         hint = CaptionLabel("拖拽卡片排序 · 点击图片预览 · Ctrl+滚轮切列数"); layout.addWidget(hint)
         self.scroll = ScrollArea(); self.scroll.setWidgetResizable(True)
-        self.scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
-        self.grid_widget = QWidget(); self.grid_widget.setStyleSheet("background: transparent;")
+        self.scroll.setStyleSheet("QScrollArea { border: none; }")
+        self.grid_widget = QWidget()
         self.grid_layout = QGridLayout(self.grid_widget); self.grid_layout.setSpacing(12)
         self.grid_layout.setContentsMargins(0, 0, 0, 0); self.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.scroll.setWidget(self.grid_widget); layout.addWidget(self.scroll)
+
+    def show_processing(self):
+        self.results = []
+        for c in self._cards: c.setParent(None)
+        self._cards.clear()
+        while self.grid_layout.count():
+            item = self.grid_layout.takeAt(0)
+            if item.widget(): item.widget().setParent(None)
+        self.top_lbl.setText("📸 排名 · 处理中...")
 
     def set_results(self, results):
         self.results = results; self._cols = self._auto_cols(); self._build_grid()
@@ -496,44 +517,63 @@ class DashboardPage(QWidget):
         self._setup_ui()
 
     def _setup_ui(self):
-        
-        layout = QVBoxLayout(self); layout.setAlignment(Qt.AlignCenter); layout.setSpacing(20)
-        layout.setContentsMargins(60, 48, 60, 48)
-        title = TitleLabel("SharpnessPicker"); title.setStyleSheet("font-size: 28px;")
-        layout.addWidget(title, alignment=Qt.AlignCenter)
-        layout.addWidget(BodyLabel("从多张相似照片中自动挑选最清晰的一张"), alignment=Qt.AlignCenter)
-        layout.addSpacing(4)
-        self.drop = CardWidget(); self.drop.setAcceptDrops(True); self.drop.setMinimumHeight(160); self.drop.setMaximumWidth(600)
-        dl = QVBoxLayout(self.drop); dl.setAlignment(Qt.AlignCenter); dl.setSpacing(10)
-        icon_lbl = BodyLabel("📸"); icon_lbl.setStyleSheet("font-size: 36px;"); dl.addWidget(icon_lbl, alignment=Qt.AlignCenter)
-        dl.addWidget(BodyLabel("拖拽照片到此处，或点击下方按钮选择文件"), alignment=Qt.AlignCenter)
-        dl.addWidget(CaptionLabel("支持 JPG · PNG · ARW · CR2 · NEF · RAF · DNG"), alignment=Qt.AlignCenter)
+        layout = QVBoxLayout(self); layout.setAlignment(Qt.AlignCenter); layout.setSpacing(0)
+        layout.setContentsMargins(0, 48, 0, 40)
+
+        # 统一卡片容器（宽度 0.6 窗口）
+        self._main_card = CardWidget()
+        card = self._main_card
+        cl = QVBoxLayout(card); cl.setSpacing(20); cl.setContentsMargins(36, 32, 36, 28)
+        card.setMinimumWidth(400)
+
+        cl.addWidget(TitleLabel("SharpnessPicker"), alignment=Qt.AlignCenter)
+        cl.addWidget(BodyLabel("从多张相似照片中自动挑选最清晰的一张"), alignment=Qt.AlignCenter)
+
+        # 拖拽区
+        self.drop = CardWidget(); self.drop.setAcceptDrops(True); self.drop.setMinimumHeight(160)
+        dl = QVBoxLayout(self.drop); dl.setAlignment(Qt.AlignCenter); dl.setSpacing(8)
+        icon_lbl = BodyLabel("📷"); icon_lbl.setStyleSheet("font-size: 48px;"); dl.addWidget(icon_lbl, alignment=Qt.AlignCenter)
+        dl.addWidget(BodyLabel("拖拽照片或点击下方按钮"), alignment=Qt.AlignCenter)
         self.drop.dragEnterEvent = lambda e: e.acceptProposedAction() if e.mimeData().hasUrls() else None
         self.drop.dropEvent = lambda e: self._drop(e)
-        layout.addWidget(self.drop, alignment=Qt.AlignCenter)
-        settings_card = CardWidget(); settings_card.setMaximumWidth(600)
-        sl = QVBoxLayout(settings_card); sl.setSpacing(14); sl.setContentsMargins(20, 16, 20, 16)
-        cr = QHBoxLayout(); cr.setSpacing(12)
+        cl.addWidget(self.drop)
+
+        # 裁切 + 对焦
+        cr = QHBoxLayout(); cr.setSpacing(16)
         cr.addWidget(BodyLabel("裁切区域"))
         self.crop_slider = Slider(Qt.Horizontal); self.crop_slider.setRange(50, 2000); self.crop_slider.setValue(400)
         self.crop_slider.valueChanged.connect(lambda v: (setattr(self, '_crop_size', v), self.crop_lbl.setText(f"{v}×{v}")))
-        cr.addWidget(self.crop_slider); self.crop_lbl = BodyLabel("400×400"); self.crop_lbl.setFixedWidth(70); cr.addWidget(self.crop_lbl)
-        sl.addLayout(cr)
+        cr.addWidget(self.crop_slider); self.crop_lbl = BodyLabel("400×400"); self.crop_lbl.setFixedWidth(80); cr.addWidget(self.crop_lbl)
+        cl.addLayout(cr)
         mr = QHBoxLayout(); mr.setSpacing(12)
         mr.addWidget(BodyLabel("对焦点检测"))
         self.manual_switch = SwitchButton(); self.manual_switch.setOnText("手动"); self.manual_switch.setOffText("自动")
         self.manual_switch.checkedChanged.connect(lambda v: setattr(self, '_manual', v))
-        mr.addWidget(self.manual_switch); mr.addStretch(); sl.addLayout(mr)
-        layout.addWidget(settings_card, alignment=Qt.AlignCenter)
+        mr.addWidget(self.manual_switch); mr.addStretch(); cl.addLayout(mr)
+
+        # 按钮
         br = QHBoxLayout(); br.setAlignment(Qt.AlignCenter); br.setSpacing(16)
         self.select_btn = PrimaryPushButton("📁 选择照片文件"); self.select_btn.setMinimumWidth(240)
         self.select_btn.clicked.connect(self._select); br.addWidget(self.select_btn)
-        self.cancel_btn = PushButton("✕ 取消处理"); self.cancel_btn.setVisible(False); self.cancel_btn.setMinimumWidth(120)
-        br.addWidget(self.cancel_btn); layout.addLayout(br)
-        self.progress = ProgressBar(); self.progress.setVisible(False); self.progress.setMaximumWidth(600)
-        layout.addWidget(self.progress, alignment=Qt.AlignCenter)
+        self.cancel_btn = PushButton("✕ 取消处理"); self.cancel_btn.setVisible(False); self.cancel_btn.setMinimumWidth(140)
+        br.addWidget(self.cancel_btn); cl.addLayout(br)
+
+        # 进度
+        self.progress = ProgressBar(); self.progress.setVisible(False)
+        cl.addWidget(self.progress)
         self.progress_lbl = BodyLabel(""); self.progress_lbl.setVisible(False); self.progress_lbl.setAlignment(Qt.AlignCenter)
-        layout.addWidget(self.progress_lbl); layout.addStretch()
+        cl.addWidget(self.progress_lbl)
+
+        layout.addWidget(card, alignment=Qt.AlignCenter)
+        # 次要信息
+        layout.addWidget(CaptionLabel("支持 JPG · PNG · ARW · CR2 · NEF · RAF · DNG 格式"), alignment=Qt.AlignCenter)
+        layout.addStretch()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        w = max(400, int(self.width() * 0.6))
+        self._main_card.setMaximumWidth(w)
+        self._main_card.setMinimumWidth(w)
 
     def _drop(self, e):
         files = [u.toLocalFile() for u in e.mimeData().urls()
@@ -548,7 +588,10 @@ class DashboardPage(QWidget):
     def set_processing(self, active):
         self.select_btn.setVisible(not active); self.cancel_btn.setVisible(active)
         self.progress.setVisible(active); self.progress_lbl.setVisible(active)
-        if not active: self.progress.setValue(0); self.progress_lbl.setText("")
+        if active:
+            self.cancel_btn.setEnabled(True); self.cancel_btn.setText("✕ 取消处理")
+        else:
+            self.progress.setValue(0); self.progress_lbl.setText("")
 
     def set_progress(self, cur, tot, fn):
         self.progress.setValue(int(cur / tot * 100))
@@ -570,9 +613,8 @@ class AllBatchesPage(QWidget):
     def __init__(self, batch_manager, parent=None):
         super().__init__(parent)
         self._bm = batch_manager
-        self.setStyleSheet("background: transparent;")
         layout = QVBoxLayout(self); layout.setContentsMargins(24, 16, 24, 16); layout.setSpacing(12)
-        layout.addWidget(SubtitleLabel("📂 全部历史"))
+        layout.addWidget(TitleLabel("📂 全部历史"))
         self.scroll = ScrollArea(); self.scroll.setWidgetResizable(True)
         self._container = QWidget()
         self._grid = QGridLayout(self._container)
@@ -583,38 +625,24 @@ class AllBatchesPage(QWidget):
         layout.addWidget(self._empty_lbl)
 
     def _thumb(self, batch):
-        """加载批次第一张图，裁切为中心正方形缩略图"""
-        S = 140
+        S = 100
         thumb = QLabel(); thumb.setFixedSize(S, S); thumb.setScaledContents(True)
-        thumb.setStyleSheet("background: palette(mid); border-radius: 8px;")
-        if not batch.files:
+        thumb.setAlignment(Qt.AlignCenter)
+        # 优先用预生成的缩略图
+        if batch.thumbnail is not None:
+            thumb.setPixmap(batch.thumbnail)
+            thumb.setStyleSheet("border-radius: 8px;")
             return thumb
-        path = batch.files[0]
-        try:
-            ext = Path(path).suffix.lower()
-            if ext in ['.arw', '.raf', '.cr2', '.cr3', '.nef', '.dng'] and RAWPY_AVAILABLE:
-                import rawpy
-                with rawpy.imread(path) as raw:
-                    rgb = raw.postprocess(use_camera_wb=True, half_size=False, output_bps=8)
-            else:
-                pil = PILImage.open(path).convert('RGB')
-                rgb = np.array(pil)
-            # 中心内切正方形裁切
-            h, w = rgb.shape[:2]
-            side = min(h, w)
-            top = (h - side) // 2
-            left = (w - side) // 2
-            crop = rgb[top:top + side, left:left + side]
-            crop = np.array(PILImage.fromarray(crop).resize((S, S), PILImage.Resampling.LANCZOS))
-            qimg = QImage(crop.data, S, S, S * 3, QImage.Format_RGB888).copy()
-            thumb.setPixmap(QPixmap.fromImage(qimg))
-        except Exception:
-            pass
+        # 纯色占位
+        colors = {"done": "#0a2a0a", "processing": "#2a2a0a", "error": "#2a0a0a", "pending": "#1a1a1e"}
+        icons = {"done": "✅", "processing": "🔄", "error": "❌", "pending": "⏳"}
+        thumb.setText(icons.get(batch.status, "📷"))
+        thumb.setStyleSheet(f"background: {colors.get(batch.status, '#1a1a1e')}; border-radius: 8px; font-size: 32px;")
         return thumb
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.refresh()
+        QTimer.singleShot(0, self.refresh)
 
     def refresh(self):
         while self._grid.count():
@@ -625,7 +653,7 @@ class AllBatchesPage(QWidget):
         self._empty_lbl.setVisible(len(batches) == 0)
         COLS = 4
         for i, b in enumerate(batches):
-            card = CardWidget(); card.setFixedSize(200, 235)
+            card = CardWidget(); card.setFixedSize(180, 200)
             cv = QVBoxLayout(card); cv.setContentsMargins(6, 6, 6, 6); cv.setSpacing(3)
             icons = {"done": "✅", "processing": "🔄", "error": "❌", "pending": "⏳"}
             cv.addWidget(self._thumb(b), alignment=Qt.AlignCenter)
@@ -649,8 +677,13 @@ class MainWindow(MSFluentWindow):
         self.setWindowTitle("SharpnessPicker")
         self.resize(1100, 760); self.setMinimumSize(700, 500)
         self.setAcceptDrops(True)
-        self.is_mica_enabled = False
-        self.setMicaEffectEnabled(False)
+        self.is_mica_enabled = True
+        self.setMicaEffectEnabled(True)
+        self.setStyleSheet("background: transparent;")
+        self.stackedWidget.setStyleSheet("background: transparent;")
+        icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")
+        if os.path.exists(icon_path):
+            self.setWindowIcon(QIcon(icon_path))
 
         self._bm = BatchManager()
         self._batch_pages = {}  # batch_id -> RankingPage
@@ -694,29 +727,32 @@ class MainWindow(MSFluentWindow):
         # Settings page - 用 ScrollArea 包裹
         settings_scroll = ScrollArea()
         settings_scroll.setWidgetResizable(True)
+        settings_scroll.setStyleSheet("QScrollArea { border: none; }")
         settings_inner = QWidget()
-        settings_inner.setStyleSheet("background: transparent;")
         sl = QVBoxLayout(settings_inner); sl.setContentsMargins(24, 20, 24, 20); sl.setSpacing(16)
         settings_scroll.setWidget(settings_inner)
-        self.settings_page.setStyleSheet("background: transparent;")
+        
         outer = QVBoxLayout(self.settings_page); outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(settings_scroll)
 
         sl.addWidget(TitleLabel("⚙️ 设置"))
         sl.addSpacing(4)
 
+        import winsound
+
         # ── 外观 ──
         themes = ["深色", "浅色", "跟随系统"]
         appearance_group = SettingCardGroup("外观", settings_inner)
         self._theme_card = ComboBoxSettingCard(
-            OptionsConfigItem("Appearance", "Theme", "Dark", OptionsValidator(themes)),
+            OptionsConfigItem("Appearance", "Theme", "跟随系统", OptionsValidator(themes)),
             FI.BRUSH, "主题模式", "选择深色、浅色或跟随系统", themes, settings_inner)
+        self._theme_card.comboBox.setCurrentIndex(2)  # 默认跟随系统
         self._theme_card.comboBox.currentIndexChanged.connect(self._on_theme_changed)
         appearance_group.addSettingCard(self._theme_card)
         self._mica_card = SwitchSettingCard(
-            FI.BRUSH, "云母效果",
-            "启用 Windows 11 半透明背景材质",
-            ConfigItem("Appearance", "Mica", False), settings_inner)
+            FI.BRUSH, "云母效果", "启用 Windows 11 半透明背景材质",
+            ConfigItem("Appearance", "Mica", True), settings_inner)
+        self._mica_card.switchButton.setChecked(True)  # 默认开启
         self._mica_card.switchButton.checkedChanged.connect(self._on_mica_toggled)
         appearance_group.addSettingCard(self._mica_card)
         sl.addWidget(appearance_group)
@@ -740,11 +776,9 @@ class MainWindow(MSFluentWindow):
         output_group = SettingCardGroup("输出", settings_inner)
         self._output_card = ComboBoxSettingCard(
             OptionsConfigItem("Output", "Mode", "移到「待删除」文件夹", OptionsValidator(outputs)),
-            FI.SAVE, "「仅保留最清晰」行为",
-            "执行时如何处理其他照片", outputs, settings_inner)
+            FI.SAVE, "「仅保留最清晰」行为", "执行时如何处理其他照片", outputs, settings_inner)
         self._output_card.comboBox.currentIndexChanged.connect(self._on_output_changed)
         output_group.addSettingCard(self._output_card)
-        # 自定义路径行（默认隐藏）
         self._output_path_row = QHBoxLayout()
         self._output_path_lbl = BodyLabel("自定义路径")
         self._output_path_edit = QLabel("未选择")
@@ -763,23 +797,29 @@ class MainWindow(MSFluentWindow):
         # ── 通知 ──
         notify_group = SettingCardGroup("通知", settings_inner)
         self._notify_card = SwitchSettingCard(
-            FI.MESSAGE, "任务完成通知",
-            "后台任务处理完毕时播放系统音效",
+            FI.MESSAGE, "任务完成通知", "后台任务处理完毕时播放音效",
             ConfigItem("Notify", "Enabled", False), settings_inner)
         self._notify_card.switchButton.checkedChanged.connect(
             lambda v: QApplication.instance().setProperty('notify_enabled', v))
         notify_group.addSettingCard(self._notify_card)
 
-        import winsound
-        sounds = ["默认响声", "系统提示", "系统感叹", "系统错误", "系统疑问", "系统启动"]
-        sound_aliases = ["SystemDefault", "SystemAsterisk", "SystemExclamation",
-                         "SystemHand", "SystemQuestion", "SystemStart"]
+        # 扫描 audio/notification-sound 目录
+        sound_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                 "audio", "notification-sound")
+        sound_files = []
+        if os.path.isdir(sound_dir):
+            for f in sorted(os.listdir(sound_dir)):
+                if f.lower().endswith(('.wav', '.mp3', '.flac', '.ogg')):
+                    sound_files.append(os.path.join(sound_dir, f))
+        sounds = ["系统默认"] + [os.path.splitext(os.path.basename(p))[0] for p in sound_files]
+        self._sound_paths = [None] + sound_files  # None = 系统默认
+
         self._sound_card = ComboBoxSettingCard(
-            OptionsConfigItem("Notify", "Sound", "默认响声", OptionsValidator(sounds)),
-            FI.VOLUME, "通知音效", "选择任务完成时播放的系统音效", sounds, settings_inner)
-        self._sound_card.comboBox.currentIndexChanged.connect(
-            lambda idx: (winsound.PlaySound(sound_aliases[idx], winsound.SND_ALIAS | winsound.SND_ASYNC),
-                         QApplication.instance().setProperty('notify_sound_idx', idx)))
+            OptionsConfigItem("Notify", "Sound", "系统默认", OptionsValidator(sounds)),
+            FI.VOLUME, "通知音效",
+            f"系统默认响声 + {len(sound_files)} 个自定义音效" if sound_files else "将音效文件放入 audio/notification-sound/",
+            sounds, settings_inner)
+        self._sound_card.comboBox.currentIndexChanged.connect(self._on_sound_changed)
         notify_group.addSettingCard(self._sound_card)
         sl.addWidget(notify_group)
 
@@ -794,7 +834,7 @@ class MainWindow(MSFluentWindow):
         sl.addStretch()
 
         # About page
-        self.about_page.setStyleSheet("background: transparent;")
+        
         al = QVBoxLayout(self.about_page); al.setContentsMargins(24, 16, 24, 16); al.setSpacing(12)
         al.addWidget(TitleLabel("ℹ️ 关于 SharpnessPicker"))
         al.addWidget(BodyLabel("从多张相似照片中自动挑选最清晰的一张。"))
@@ -805,7 +845,7 @@ class MainWindow(MSFluentWindow):
         al.addStretch()
 
         # Help page
-        self.help_page.setStyleSheet("background: transparent;")
+        
         hl = QVBoxLayout(self.help_page); hl.setContentsMargins(24, 16, 24, 16); hl.setSpacing(12)
         hl.addWidget(TitleLabel("❓ 操作提示"))
         for t in [
@@ -837,7 +877,7 @@ class MainWindow(MSFluentWindow):
         supported = [f for f in files if any(f.lower().endswith(e) for e in
             ['.jpg', '.jpeg', '.png', '.arw', '.cr2', '.nef', '.raf', '.dng'])]
         if not supported: InfoBar.error("错误", "无支持格式", duration=3000, parent=self); return
-        name = f"{os.path.basename(supported[0])} 等{len(supported)}张"
+        name = f"{len(supported)} 张"
         crop = self._dash.crop_size; manual = self._dash.manual
         manual_center = None
         if manual:
@@ -850,7 +890,10 @@ class MainWindow(MSFluentWindow):
         bid = self._bm.create(name, supported, crop)
         batch = self._bm.get(bid); batch.manual_center = manual_center
         self._add_batch_nav(bid, name)
-        self._update_batch_nav_name(bid, name, "processing")
+        # 排名页显示处理中
+        if bid in self._batch_pages:
+            _, ranking = self._batch_pages[bid]
+            ranking.show_processing()
         self._current_batch_id = bid
         self._dash.set_processing(True)
 
@@ -872,15 +915,26 @@ class MainWindow(MSFluentWindow):
         batch.start(on_progress, on_done, on_error)
 
     def _on_cancel_current(self):
-        if self._current_batch_id:
-            b = self._bm.get(self._current_batch_id)
-            if b: b.cancel()
         self._dash.set_processing(False)
+        self._dash.cancel_btn.setVisible(False)
+        self._dash.select_btn.setVisible(True)
+        bid = self._current_batch_id
+        if bid:
+            b = self._bm.get(bid)
+            if b:
+                b._cancel.set()
+                b.status = "error"
+                b.error_msg = "用户取消"
+            self._bm.remove(bid)
+            if bid in self._batch_pages:
+                page, _ = self._batch_pages.pop(bid)
+                self.removeInterface(page)
+            self.all_batches_page.refresh()
+        self._current_batch_id = None
 
     def _on_theme_changed(self, idx):
         theme_map = {0: Theme.DARK, 1: Theme.LIGHT, 2: Theme.AUTO}
         setTheme(theme_map.get(idx, Theme.AUTO))
-        self.setMicaEffectEnabled(self.is_mica_enabled)
 
     def _on_mica_toggled(self, enabled):
         self.is_mica_enabled = enabled
@@ -888,6 +942,21 @@ class MainWindow(MSFluentWindow):
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
             self.style().polish(self)
         self.setMicaEffectEnabled(enabled)
+
+    def _on_sound_changed(self, idx):
+        path = self._sound_paths[idx]
+        QApplication.instance().setProperty('notify_sound_path', path)
+        if path:  # 预览播放
+            try:
+                from PySide6.QtMultimedia import QSoundEffect
+                from PySide6.QtCore import QUrl
+                eff = QSoundEffect()
+                eff.setSource(QUrl.fromLocalFile(path))
+                eff.setVolume(0.5)
+                eff.play()
+            except Exception:
+                import winsound
+                winsound.PlaySound("SystemDefault", winsound.SND_ALIAS | winsound.SND_ASYNC)
 
     def _on_output_changed(self, idx):
         self._output_path_widget.setVisible(idx == 2)  # 2 = 自定义路径
@@ -958,7 +1027,6 @@ class ManualSelectDialog(QDialog):
         self._pix = QPixmap.fromImage(qimg)
         self.setWindowTitle(f"框选比对区域 - {os.path.basename(image_path)}")
         self.setWindowFlags(Qt.Window | Qt.WindowCloseButtonHint | Qt.WindowMaximizeButtonHint)
-        self.setWindowState(Qt.WindowMaximized)
         layout = QVBoxLayout(self); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(0)
         self.view = QGraphicsView(); self.view.setStyleSheet("border: none;")
         self.view.setDragMode(QGraphicsView.NoDrag)
@@ -979,6 +1047,7 @@ class ManualSelectDialog(QDialog):
         self.view.mouseMoveEvent = self._move
         self.view.mouseReleaseEvent = self._release
         self.view.wheelEvent = self._zoom
+        self.setWindowState(Qt.WindowMaximized)
 
     def _load_img(self, path):
         ext = Path(path).suffix.lower()
@@ -1030,7 +1099,8 @@ class ManualSelectDialog(QDialog):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if not self._zoomed: self.view.fitInView(self._scene.sceneRect(), Qt.KeepAspectRatio)
+        if hasattr(self, '_zoomed') and not self._zoomed:
+            self.view.fitInView(self._scene.sceneRect(), Qt.KeepAspectRatio)
 
     def _on_confirm(self):
         if self._sx >= 0 and max(abs(self._ex - self._sx), abs(self._ey - self._sy)) >= 10:
@@ -1045,23 +1115,10 @@ class ManualSelectDialog(QDialog):
 
 def main():
     app = QApplication(sys.argv)
-    app.setStyleSheet("""
-        QScrollBar:vertical { width: 8px; background: transparent; margin: 0; }
-        QScrollBar::handle:vertical { background: palette(mid); border-radius: 4px; min-height: 30px; }
-        QScrollBar::handle:vertical:hover { background: palette(dark); }
-        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
-        QScrollBar:horizontal { height: 8px; background: transparent; }
-        QScrollBar::handle:horizontal { background: palette(mid); border-radius: 4px; min-width: 30px; }
-        QScrollBar::handle:horizontal:hover { background: palette(dark); }
-        QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }
-    """)
+    app.setStyleSheet("QComboBox QAbstractItemView { background: palette(base); border: none; }")
     icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")
     if os.path.exists(icon_path): app.setWindowIcon(QIcon(icon_path))
-    setTheme(Theme.DARK); setThemeColor("#00ed64")
-    font = QFont("Microsoft YaHei UI", 10)
-    if font.pointSize() <= 0:
-        font = QFont("Segoe UI", 10)
-    app.setFont(font)
+    setTheme(Theme.AUTO); setThemeColor("#00ed64")
     window = MainWindow(); window.show()
     sys.exit(app.exec())
 
