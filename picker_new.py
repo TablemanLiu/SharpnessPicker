@@ -314,6 +314,10 @@ class FullPreviewDialog(QDialog):
         bar.addStretch(); layout.addLayout(bar)
         self.setWindowState(Qt.WindowMaximized)
         self._fitted = False
+        self.view.wheelEvent = self._wheel_zoom
+
+    def _wheel_zoom(self, event):
+        self.view.scale(*(1.15 if event.angleDelta().y() > 0 else 0.87 for _ in range(2)))
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -361,9 +365,6 @@ class FullPreviewDialog(QDialog):
                          min(h, fy + half) - max(0, fy - half))
             self.view.fitInView(rect, Qt.KeepAspectRatio)
         self._update_zoom_btns()
-
-    def wheelEvent(self, event):
-        self.view.scale(*(1.15 if event.angleDelta().y() > 0 else 0.87 for _ in range(2)))
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -528,6 +529,8 @@ class RankingCard(CardWidget):
         if event.button() == Qt.LeftButton and self._drag_start is not None:
             if (event.pos() - self._drag_start).manhattanLength() <= 5:
                 self.clicked.emit(self.idx)
+                self._drag_start = None
+                return
         self._drag_start = None
         super().mouseReleaseEvent(event)
 
@@ -748,8 +751,10 @@ class AllBatchesPage(QWidget):
     def __init__(self, batch_manager, parent=None):
         super().__init__(parent)
         self._bm = batch_manager
+        self._card_w = 180  # 基准卡片宽度, Ctrl+滚轮 调整
+        self._rebuild_timer = None
         layout = QVBoxLayout(self); layout.setContentsMargins(24, 16, 24, 16); layout.setSpacing(12)
-        layout.addWidget(TitleLabel("📂 全部历史"))
+        layout.addWidget(TitleLabel("📂 全部历史 · Ctrl+滚轮 调整大小"))
         self.scroll = ScrollArea(); self.scroll.setWidgetResizable(True)
         self.scroll.setStyleSheet("QScrollArea { border: none; }")
         self._container = QWidget()
@@ -761,16 +766,18 @@ class AllBatchesPage(QWidget):
         self._grid.addWidget(self._empty_lbl, 0, 0)
         self.scroll.setWidget(self._container); layout.addWidget(self.scroll)
 
-    def _thumb(self, batch):
-        S = 100
-        thumb = QLabel(); thumb.setFixedSize(S, S); thumb.setScaledContents(True)
+    def _auto_cols(self):
+        w = self.scroll.viewport().width() if self.scroll.viewport() else 800
+        if w < 250: return 1
+        return max(1, (w + 12) // (self._card_w + 12))
+
+    def _thumb(self, batch, size):
+        thumb = QLabel(); thumb.setFixedSize(size, size); thumb.setScaledContents(True)
         thumb.setAlignment(Qt.AlignCenter)
-        # 优先用预生成的缩略图
         if batch.thumbnail is not None:
             thumb.setPixmap(batch.thumbnail)
             thumb.setStyleSheet("border-radius: 8px;")
             return thumb
-        # 纯色占位
         colors = {"done": "#0a2a0a", "processing": "#2a2a0a", "error": "#2a0a0a", "pending": "#1a1a1e"}
         icons = {"done": "✅", "processing": "🔄", "error": "❌", "pending": "⏳"}
         thumb.setText(icons.get(batch.status, "📷"))
@@ -792,12 +799,13 @@ class AllBatchesPage(QWidget):
         if not batches:
             self._grid.addWidget(self._empty_lbl, 0, 0)
             return
-        COLS = 4
+        cols = self._auto_cols()
+        thumb_s = max(60, self._card_w - 80)
         for i, b in enumerate(batches):
-            card = CardWidget(); card.setFixedSize(180, 200)
+            card = CardWidget(); card.setFixedSize(self._card_w, self._card_w + 20)
             cv = QVBoxLayout(card); cv.setContentsMargins(6, 6, 6, 6); cv.setSpacing(3)
             icons = {"done": "✅", "processing": "🔄", "error": "❌", "pending": "⏳"}
-            cv.addWidget(self._thumb(b), alignment=Qt.AlignCenter)
+            cv.addWidget(self._thumb(b, thumb_s), alignment=Qt.AlignCenter)
             cv.addWidget(StrongBodyLabel(f"{icons.get(b.status, '❓')} {b.name}"))
             cv.addWidget(CaptionLabel(f"{len(b.files)} 张 · {time.strftime('%H:%M', time.localtime(b.timestamp))}"))
             if b.status == "done" and b.results:
@@ -805,7 +813,26 @@ class AllBatchesPage(QWidget):
             elif b.status == "error":
                 cv.addWidget(CaptionLabel(b.error_msg[:40]))
             card.mousePressEvent = lambda e, bid=b.id: self.batchSelected.emit(bid)
-            self._grid.addWidget(card, i // COLS, i % COLS)
+            self._grid.addWidget(card, i // cols, i % cols)
+
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.ControlModifier:
+            self._card_w = max(120, min(320, self._card_w + (-10 if event.angleDelta().y() > 0 else 10)))
+            self.refresh()
+        else:
+            super().wheelEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._rebuild_timer is not None:
+            self.killTimer(self._rebuild_timer)
+        self._rebuild_timer = self.startTimer(150)
+
+    def timerEvent(self, event):
+        if self._rebuild_timer is not None:
+            self.killTimer(self._rebuild_timer)
+            self._rebuild_timer = None
+        self.refresh()
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -832,6 +859,16 @@ class MainWindow(MSFluentWindow):
 
         self._setup_navigation()
         self._setup_pages()
+
+        # 从持久化设置同步到 DashboardPage
+        crop_val = self._crop_card.configItem.value
+        self._dash.crop_slider.setValue(crop_val)
+        self._dash._crop_size = crop_val
+        self._dash.crop_lbl.setText(f"{crop_val}×{crop_val}")
+        manual_val = self._manual_cfg.value
+        self._dash.manual_switch.setChecked(manual_val)
+        self._dash._manual = manual_val
+
         self.navigationInterface.setCurrentItem(self.dashboard_page.objectName())
 
     def _setup_navigation(self):
@@ -916,6 +953,16 @@ class MainWindow(MSFluentWindow):
             "图片处理完成后自动跳转到排名界面（关闭则停留在当前页面）",
             ConfigItem("Processing", "JumpToRanking", True), settings_inner)
         processing_group.addSettingCard(self._jump_card)
+        self._manual_cfg = ConfigItem("Processing", "ManualFocus", False)
+        self._manual_focus_card = SwitchSettingCard(
+            FI.VIEW, "手动对焦", "开启后处理前弹窗手动框选对焦区域",
+            self._manual_cfg, settings_inner)
+        self._manual_focus_card.switchButton.checkedChanged.connect(
+            lambda v: (setattr(self._dash, '_manual', v),
+                       self._dash.manual_switch.setChecked(v)))
+        self._dash.manual_switch.checkedChanged.connect(
+            lambda v: self._manual_focus_card.switchButton.setChecked(v))
+        processing_group.addSettingCard(self._manual_focus_card)
         processing_group.addSettingCard(self._crop_card)
         workers = ["1", "2", "3", "4"]
         self._workers_card = ComboBoxSettingCard(
