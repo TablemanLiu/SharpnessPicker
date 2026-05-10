@@ -44,35 +44,16 @@ def load_image_rgb(image_path):
     else:
         return np.array(PILImage.open(image_path).convert('RGB'))
 
-def make_focus_region(image_path, focus_point, crop_size=600):
-    """从图片中提取对焦点周围的正方形区域, 失败返回 None"""
-    try:
-        rgb = load_image_rgb(image_path)
-        h, w = rgb.shape[:2]
-        x, y = focus_point
-        x, y = max(0, min(x, w - 1)), max(0, min(y, h - 1))
-        half = crop_size // 2
-        left, right = max(0, x - half), min(w, x + half)
-        top, bottom = max(0, y - half), min(h, y + half)
-        region = rgb[top:bottom, left:right]
-        if region.shape[0] < crop_size or region.shape[1] < crop_size:
-            padded = np.zeros((crop_size, crop_size, 3), dtype=np.uint8)
-            padded[:region.shape[0], :region.shape[1]] = region
-            region = padded
-        return region
-    except Exception:
-        return None
-
 def region_to_pixmap(region, size):
     """numpy 区域数组 → 缩放 → QPixmap"""
     arr = np.array(PILImage.fromarray(region).resize((size, size), PILImage.Resampling.NEAREST))
     h, w, c = arr.shape
     return QPixmap.fromImage(QImage(arr.data, w, h, w * 3, QImage.Format_RGB888).copy())
 
-def region_to_base64(region, size=150):
+def region_to_base64(region, size=400):
     """numpy 区域数组 → 缩放 → JPEG → base64 字符串"""
     buf = io.BytesIO()
-    PILImage.fromarray(region).resize((size, size), PILImage.Resampling.LANCZOS).save(buf, 'JPEG', quality=75)
+    PILImage.fromarray(region).resize((size, size), PILImage.Resampling.LANCZOS).save(buf, 'JPEG', quality=92)
     return base64.b64encode(buf.getvalue()).decode('ascii')
 
 def base64_to_region(b64):
@@ -82,6 +63,40 @@ def base64_to_region(b64):
         return np.array(img)
     except Exception:
         return None
+
+def move_to_recycle_bin(file_path):
+    """将文件移动到 Windows 回收站, 成功返回 True"""
+    import ctypes
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("wFunc", wintypes.UINT),
+            ("pFrom", wintypes.LPCWSTR),
+            ("pTo", wintypes.LPCWSTR),
+            ("fFlags", wintypes.USHORT),
+            ("fAnyOperationsAborted", wintypes.BOOL),
+            ("hNameMappings", wintypes.LPVOID),
+            ("lpszProgressTitle", wintypes.LPCWSTR),
+        ]
+
+    FO_DELETE = 3
+    FOF_ALLOWUNDO = 0x40
+    FOF_NOCONFIRMATION = 0x10
+    FOF_SILENT = 0x4
+    FOF_NOERRORUI = 0x400
+
+    pFrom = file_path + '\0\0'
+    op = SHFILEOPSTRUCTW()
+    op.wFunc = FO_DELETE
+    op.pFrom = pFrom
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+
+    try:
+        return ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) == 0
+    except Exception:
+        return False
 
 # ═══════════════════════════════════════════════════════════════════════
 # 算法层
@@ -93,18 +108,24 @@ class RawSharpnessPicker:
         self._rgb_cache = (None, None)
 
     def _find_exiftool(self):
-        found = shutil.which('exiftool') or shutil.which('exiftool.exe')
-        if found and os.path.exists(found): return found
-        for p in [os.path.expandvars(v) for v in [
-            r'%LOCALAPPDATA%\Programs\ExifTool\ExifTool.exe',
-            r'%ProgramFiles%\ExifTool\ExifTool.exe',
-            r'%ProgramFiles(x86)%\ExifTool\ExifTool.exe',
-        ]] + [r'C:\Program Files\ExifTool\ExifTool.exe',
-              r'C:\Program Files (x86)\ExifTool\ExifTool.exe']:
-            if os.path.exists(p): return p
+        # 只查找程序同目录及子文件夹下的 exiftool
         if getattr(sys, 'frozen', False):
-            local = os.path.join(os.path.dirname(sys.executable), 'exiftool.exe')
-            if os.path.exists(local): return local
+            d = os.path.dirname(sys.executable)
+        else:
+            d = os.path.dirname(os.path.abspath(__file__))
+        for exe_name in ['exiftool.exe', 'exiftool(-k).exe']:
+            local = os.path.join(d, exe_name)
+            if os.path.exists(local):
+                return local
+        # 搜索子目录（如 exiftool-13.58_64/）
+        if os.path.isdir(d):
+            for entry in os.listdir(d):
+                sub = os.path.join(d, entry)
+                if os.path.isdir(sub):
+                    for exe_name in ['exiftool.exe', 'exiftool(-k).exe']:
+                        exe = os.path.join(sub, exe_name)
+                        if os.path.exists(exe):
+                            return exe
         return None
 
     def _run_exiftool(self, image_path):
@@ -112,13 +133,16 @@ class RawSharpnessPicker:
             import subprocess, json
             exif = self._find_exiftool()
             if not exif: return None
-            r = subprocess.run([exif, '-json', image_path], capture_output=True, text=True, timeout=30)
+            r = subprocess.run([exif, '-json', image_path], capture_output=True, text=True,
+                               timeout=30, stdin=subprocess.DEVNULL)
             return json.loads(r.stdout)[0]
         except Exception: return None
 
     def _exiftool_focus(self, image_path, et_data=None):
         d = et_data if et_data is not None else self._run_exiftool(image_path)
         if d is None: return None
+
+        # Sony: FocusLocation = "imageWidth imageHeight focusX focusY" (Tag 0x202a)
         fl = d.get('FocusLocation')
         if fl and isinstance(fl, str):
             parts = fl.strip().split()
@@ -126,13 +150,52 @@ class RawSharpnessPicker:
                 rw, rh, fx, fy = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
                 if 0 < fx < rw and 0 < fy < rh: return (fx, fy)
                 if 0 < fy < rw and 0 < fx < rh: return (fy, fx)
+
+        # Canon: 部分机型提供 AF 区域坐标 + 图像尺寸
+        afx = d.get('AFAreaXPosition') or d.get('AFAreaXPos') or d.get('AFXPosition')
+        afy = d.get('AFAreaYPosition') or d.get('AFAreaYPos') or d.get('AFYPosition')
+        afw = d.get('AFAreaWidth') or d.get('AFAreaHeight')
+        if afx is not None and afy is not None:
+            try:
+                fx, fy = int(float(str(afx))), int(float(str(afy)))
+                # 用 AF 区域尺寸推算图像尺寸，或直接用 ExifTool 的 ImageWidth/Height
+                iw = int(float(str(d.get('AFImageWidth',
+                         d.get('ImageWidth', d.get('SourceImageWidth', 0))))))
+                ih = int(float(str(d.get('AFImageHeight',
+                         d.get('ImageHeight', d.get('SourceImageHeight', 0))))))
+                if iw > 0 and ih > 0 and 0 < fx < iw and 0 < fy < ih:
+                    return (fx, fy)
+            except (ValueError, TypeError, AttributeError):
+                pass
+
+        # Olympus / OM System / 部分松下: 可能是 "x y" 字符串形式
+        for tag in ['FocusPosition', 'PictureFocusPoint', 'AFPointPosition']:
+            v = d.get(tag)
+            if v and isinstance(v, str):
+                parts = v.strip().split()
+                if len(parts) >= 2:
+                    try:
+                        fx, fy = int(float(parts[0])), int(float(parts[1]))
+                        if fx > 0 and fy > 0:
+                            return (fx, fy)
+                    except ValueError:
+                        continue
+                if len(parts) >= 4:
+                    try:
+                        rw, rh, fx, fy = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
+                        if 0 < fx < rw and 0 < fy < rh: return (fx, fy)
+                    except ValueError:
+                        pass
+
         return None
 
     def _exiftool_meta(self, image_path, et_data=None):
         d = et_data if et_data is not None else self._run_exiftool(image_path)
         result = {}
         if d is None: return result
-        for k in ['FocusLocation', 'FocusFrameSize', 'AFPointSelected']:
+        for k in ['FocusLocation', 'FocusFrameSize', 'AFPointSelected',
+                  'AFAreaXPosition', 'AFAreaYPosition', 'FocusPosition',
+                  'AFImageWidth', 'AFImageHeight', 'AFPointsInFocus']:
             if k in d: result[k] = d[k]
         return result
 
@@ -183,53 +246,77 @@ class RawSharpnessPicker:
         return float(strong.var()) if len(strong) >= 20 else 0.0
 
     def _process_one(self, file_path, manual_center, crop_size):
-        et = self._run_exiftool(file_path)
-        focus_point = manual_center if manual_center else self._exiftool_focus(file_path, et_data=et)
-        need_grid = (focus_point is None)
-        rgb = self._load_rgb(file_path) if need_grid else None
-        if need_grid: focus_point = self._grid_search_sharpest(file_path, rgb=rgb)
-        if rgb is not None: self._rgb_cache = (file_path, rgb)
-        exif_info = self._exiftool_meta(file_path, et_data=et)
-        region = self.extract_focus_region(file_path, focus_point, size=crop_size, rgb=rgb)
-        sharpness = self.calculate_sharpness(region)
-        return {'path': file_path, 'name': os.path.basename(file_path),
-                'focus_point': focus_point, 'exif_info': exif_info,
-                'sharpness': sharpness, 'region': region,
-                'crop_size': crop_size}
+        try:
+            et = self._run_exiftool(file_path)
+            focus_point = manual_center if manual_center else self._exiftool_focus(file_path, et_data=et)
+            need_grid = (focus_point is None)
+            rgb = self._load_rgb(file_path) if need_grid else None
+            if need_grid: focus_point = self._grid_search_sharpest(file_path, rgb=rgb)
+            exif_info = self._exiftool_meta(file_path, et_data=et)
+            region = self.extract_focus_region(file_path, focus_point, size=crop_size, rgb=rgb)
+            sharpness = self.calculate_sharpness(region)
+            return {'path': file_path, 'name': os.path.basename(file_path),
+                    'focus_point': focus_point, 'exif_info': exif_info,
+                    'sharpness': sharpness, 'region': region,
+                    'crop_size': crop_size}
+        except Exception:
+            return {'path': file_path, 'name': os.path.basename(file_path),
+                    'focus_point': (0, 0), 'exif_info': {},
+                    'sharpness': -1, 'region': None,
+                    'crop_size': crop_size, 'error': True}
 
     def process_files(self, file_paths, progress_callback=None, manual_center=None,
-                      cancel_flag=None, crop_size=600):
+                      cancel_flag=None, crop_size=600, max_workers=4):
         from concurrent.futures import ThreadPoolExecutor, as_completed
         self.results = []
         if not file_paths: return self.results
         n = len(file_paths); done = [0]
-        with ThreadPoolExecutor(max_workers=min(4, n)) as ex:
+        with ThreadPoolExecutor(max_workers=max(min(max_workers, n), 1)) as ex:
             futs = {ex.submit(self._process_one, p, manual_center, crop_size): p for p in file_paths}
             for fut in as_completed(futs):
                 if cancel_flag and cancel_flag(): ex.shutdown(wait=False, cancel_futures=True); break
                 r = fut.result(); self.results.append(r); done[0] += 1
                 if progress_callback: progress_callback(done[0], n, r['name'])
-        self.results.sort(key=lambda x: x['sharpness'], reverse=True)
+        # 成功的结果按清晰度降序排列，失败的结果（sharpness=-1）排在最后
+        ok = [r for r in self.results if r.get('sharpness', 0) >= 0]
+        fail = [r for r in self.results if r.get('sharpness', 0) < 0]
+        ok.sort(key=lambda x: x['sharpness'], reverse=True)
+        self.results = ok + fail
         return self.results
 
-    def keep_sharpest_only(self):
+    def keep_sharpest_only(self, output_mode=0, custom_path=None):
+        """output_mode: 0=待删除文件夹, 1=回收站, 2=自定义路径"""
         if not self.results: return 0
-        best_path = self.results[0]['path']; best_dir = os.path.dirname(best_path)
-        trash_dir = os.path.join(best_dir, "待删除"); os.makedirs(trash_dir, exist_ok=True)
+        best_path = self.results[0]['path']
         count = 0
+        if output_mode == 2 and custom_path:
+            os.makedirs(custom_path, exist_ok=True)
         for result in self.results[1:]:
             src = result['path']
             if not os.path.exists(src):
-                continue  # 文件已被移动或删除，跳过
+                continue
             try:
-                if os.path.dirname(src) != best_dir:
-                    sub_dir = os.path.join(trash_dir, os.path.basename(os.path.dirname(src)))
-                    os.makedirs(sub_dir, exist_ok=True)
-                    shutil.move(src, os.path.join(sub_dir, result['name']))
-                else:
-                    shutil.move(src, os.path.join(trash_dir, result['name']))
-                count += 1
-            except FileNotFoundError:
+                if output_mode == 1:
+                    if move_to_recycle_bin(src):
+                        count += 1
+                elif output_mode == 2 and custom_path:
+                    dst = os.path.join(custom_path, result['name'])
+                    if os.path.exists(dst):
+                        base, ext = os.path.splitext(result['name'])
+                        dst = os.path.join(custom_path, f"{base}_1{ext}")
+                    shutil.move(src, dst)
+                    count += 1
+                else:  # 0 或默认：待删除文件夹
+                    best_dir = os.path.dirname(best_path)
+                    trash_dir = os.path.join(best_dir, "待删除"); os.makedirs(trash_dir, exist_ok=True)
+                    if os.path.dirname(src) != best_dir:
+                        sub_dir = os.path.join(trash_dir, os.path.basename(os.path.dirname(src)))
+                        os.makedirs(sub_dir, exist_ok=True)
+                        shutil.move(src, os.path.join(sub_dir, result['name']))
+                    else:
+                        shutil.move(src, os.path.join(trash_dir, result['name']))
+                    count += 1
+            except Exception:
                 continue
         return count
 
@@ -255,11 +342,11 @@ class BatchInfo:
         self._cancel = threading.Event()
         self._worker = None
 
-    def start(self, progress_cb, done_cb, error_cb):
+    def start(self, progress_cb, done_cb, error_cb, max_workers=4):
         self.status = "processing"
         self._cancel.clear()
         self._worker = ProcessWorker(self.picker, self.files, self.crop_size,
-                                     self._cancel, self.manual_center)
+                                     self._cancel, self.manual_center, max_workers)
         self._worker.progress.connect(progress_cb)
         self._worker.finished.connect(lambda r: self._on_done(r, done_cb))
         self._worker.error.connect(lambda m: self._on_error(m, error_cb))
@@ -503,7 +590,11 @@ class RankingCard(CardWidget):
         self._img_lbl.setScaledContents(True)
         self._img_lbl.setStyleSheet("border-radius: 6px;")
 
-        if file_missing:
+        if result.get('error'):
+            self._img_lbl.setText("❌\n加载失败")
+            self._img_lbl.setAlignment(Qt.AlignCenter)
+            self._img_lbl.setStyleSheet("border-radius: 6px; background: #2a0a0a; color: #e63946; font-size: 12px;")
+        elif file_missing:
             self._img_lbl.setText("📁\n文件已移动")
             self._img_lbl.setAlignment(Qt.AlignCenter)
             self._img_lbl.setStyleSheet("border-radius: 6px; background: #1a1a1e; color: #666; font-size: 12px;")
@@ -518,16 +609,28 @@ class RankingCard(CardWidget):
         name.setMaximumHeight(34)
         view.addWidget(name)
 
-        score = StrongBodyLabel(f"清晰度 {result['sharpness']:.1f}")
-        score.setStyleSheet("color: #00ed64;")
+        if result.get('error'):
+            score = StrongBodyLabel("加载失败")
+            score.setStyleSheet("color: #e63946;")
+        else:
+            score = StrongBodyLabel(f"清晰度 {result['sharpness']:.1f}")
+            score.setStyleSheet("color: #00ed64;")
         view.addWidget(score)
 
         ei = result.get('exif_info', {})
-        loc = ei.get('FocusLocation', '')
         fp = result['focus_point']
+        # Sony: FocusLocation = "iw ih fx fy"
+        loc = ei.get('FocusLocation', '')
         if loc and isinstance(loc, str) and len(loc.strip().split()) >= 4:
             parts = loc.strip().split()
-            ls = f"焦点 ({parts[2]},{parts[3]})"
+            ls = f"焦点 EXIF ({parts[2]},{parts[3]})"
+        elif ei.get('AFAreaXPosition') or ei.get('AFAreaYPosition'):
+            ls = f"焦点 EXIF ({fp[0]},{fp[1]})"
+        elif ei.get('FocusPosition'):
+            ls = f"焦点 EXIF ({fp[0]},{fp[1]})"
+        elif ei.get('AFPointsInFocus'):
+            afp = str(ei['AFPointsInFocus'])
+            ls = f"网格 ({fp[0]},{fp[1]}) [{afp[:20]}]"
         else:
             ls = f"网格 ({fp[0]},{fp[1]})"
         fl = CaptionLabel(ls)
@@ -556,8 +659,6 @@ class RankingCard(CardWidget):
 
     def _on_context_menu(self, pos):
         menu = RoundMenu(parent=self)
-
-        
         path = self.result.get('path', '')
         if path:
             menu.addAction(Action(FI.FOLDER, "在资源管理器中定位"))
@@ -689,6 +790,7 @@ class RankingPage(QWidget):
     backRequested = Signal()
     keepRequested = Signal()
     reprocessRequested = Signal()
+    clearRequested = Signal()
     _user_cols = 0  # 0=auto, >0=用户手动设置的全局列数
 
     def __init__(self, parent=None):
@@ -701,29 +803,18 @@ class RankingPage(QWidget):
     def _setup_ui(self):
 
         layout = QVBoxLayout(self); layout.setContentsMargins(24, 16, 24, 16); layout.setSpacing(12)
-        bar = QHBoxLayout()
+        bar = QHBoxLayout(); bar.setSpacing(8)
         self.top_lbl = TitleLabel("📸 排名"); bar.addWidget(self.top_lbl); bar.addStretch()
         self.reprocess_btn = PushButton("✏️ 重新框选")
-        self.reprocess_btn.setFixedHeight(36)
         self.reprocess_btn.clicked.connect(self.reprocessRequested.emit)
         bar.addWidget(self.reprocess_btn)
-        bar.addSpacing(8)
-        self.keep_btn = PushButton("🗑️ 仅保留最清晰")
-        self.keep_btn.setFixedHeight(36)
-        self.keep_btn.setStyleSheet("""
-            PushButton {
-                background-color: #e63946;
-
-            }
-            PushButton:hover {
-                background-color: #c1121f;
-            }
-            PushButton:pressed {
-                background-color: #9a1a26;
-            }
-        """)
+        self.clear_btn = PushButton("🗑️ 清除此组图")
+        self.clear_btn.clicked.connect(self.clearRequested.emit)
+        bar.addWidget(self.clear_btn)
+        layout.addLayout(bar)
+        self.keep_btn = PrimaryPushButton("仅保留最清晰")
         self.keep_btn.clicked.connect(self.keepRequested.emit)
-        bar.addWidget(self.keep_btn); layout.addLayout(bar)
+        bar.addWidget(self.keep_btn)
         hint = CaptionLabel("拖拽卡片排序 · 点击图片预览 · Ctrl+滚轮切列数"); layout.addWidget(hint)
         self.scroll = ScrollArea(); self.scroll.setWidgetResizable(True)
         self.scroll.setStyleSheet("QScrollArea { border: none; }")
@@ -935,13 +1026,12 @@ class AllBatchesPage(QWidget):
 
         # 标题栏 + 按钮
         bar = QHBoxLayout()
-        bar.addWidget(TitleLabel("📂 全部历史 · Ctrl+滚轮 调整大小"))
+        bar.addWidget(TitleLabel("📂 全部历史"))
         bar.addStretch()
-        self._clear_btn = PushButton("清除所有历史")
+        self._clear_btn = PushButton("🗑️ 清除所有历史")
         self._clear_btn.clicked.connect(self.clearAllRequested.emit)
         bar.addWidget(self._clear_btn)
-        self._keep_all_btn = PushButton("🗑️ 全部仅保留最清晰")
-        self._keep_all_btn.setStyleSheet("PushButton { background-color: #e63946; } PushButton:hover { background-color: #c1121f; }")
+        self._keep_all_btn = PrimaryPushButton("全部仅保留最清晰")
         self._keep_all_btn.clicked.connect(self.keepAllRequested.emit)
         bar.addWidget(self._keep_all_btn)
         layout.addLayout(bar)
@@ -1288,6 +1378,7 @@ class MainWindow(MSFluentWindow):
         ranking = RankingPage()
         ranking.keepRequested.connect(lambda: self._on_keep_batch(batch_id))
         ranking.reprocessRequested.connect(lambda: self._on_reprocess_batch(batch_id))
+        ranking.clearRequested.connect(lambda: self._on_clear_batch(batch_id))
         pl = QVBoxLayout(page); pl.setContentsMargins(0, 0, 0, 0); pl.addWidget(ranking)
         self.addSubInterface(page, FI.PHOTO, name, position=NavigationItemPosition.SCROLL)
         self._batch_pages[batch_id] = (page, ranking)
@@ -1335,7 +1426,8 @@ class MainWindow(MSFluentWindow):
             InfoBar.error("错误", f"处理出错: {msg[:200]}", duration=5000, parent=self)
             self.all_batches_page.refresh()
 
-        batch.start(on_progress, on_done, on_error)
+        mw = int(self._workers_card.comboBox.currentText())
+        batch.start(on_progress, on_done, on_error, max_workers=mw)
 
     def _on_cancel_current(self):
         self._dash.set_processing(False)
@@ -1348,6 +1440,7 @@ class MainWindow(MSFluentWindow):
                 b._cancel.set()
                 b.status = "error"
                 b.error_msg = "用户取消"
+            self.switchTo(self.dashboard_page)
             self._bm.remove(bid)
             if bid in self._batch_pages:
                 page, _ = self._batch_pages.pop(bid)
@@ -1433,22 +1526,50 @@ class MainWindow(MSFluentWindow):
             InfoBar.error("错误", f"处理出错: {msg[:200]}", duration=5000, parent=self)
             self.all_batches_page.refresh()
 
-        b.start(on_progress, on_done, on_error)
+        mw = int(self._workers_card.comboBox.currentText())
+        b.start(on_progress, on_done, on_error, max_workers=mw)
+
+    def _output_config(self):
+        """读取当前输出模式配置"""
+        mode = self._output_card.comboBox.currentIndex()
+        path = self._output_path_edit.text() if mode == 2 else None
+        if mode == 2 and (not path or path == '未选择'):
+            return 0, None
+        return mode, path
 
     def _on_keep_batch(self, batch_id):
         b = self._bm.get(batch_id)
         if not b: return
-        n = b.picker.keep_sharpest_only()
-        if n: InfoBar.success("完成", f"已移动 {n} 张到「待删除」", duration=3000, parent=self)
+        mode, path = self._output_config()
+        labels = {0: "待删除文件夹", 1: "回收站", 2: path or "自定义路径"}
+        n = b.picker.keep_sharpest_only(output_mode=mode, custom_path=path)
+        if n: InfoBar.success("完成", f"已移动 {n} 张到「{labels.get(mode, '待删除')}」", duration=3000, parent=self)
         else: InfoBar.warning("提示", "无照片需移动", duration=2000, parent=self)
 
+    def _on_clear_batch(self, batch_id):
+        b = self._bm.get(batch_id)
+        if not b: return
+        # 正在处理时先取消再清除
+        if b.status == 'processing':
+            self._dash.set_processing(False)
+            b._cancel.set()
+        self.switchTo(self.dashboard_page)
+        self._bm.remove(batch_id)
+        if batch_id in self._batch_pages:
+            page, _ = self._batch_pages.pop(batch_id)
+            self.removeInterface(page)
+        self.all_batches_page.refresh()
+        InfoBar.success("完成", "已清除此组图", duration=2000, parent=self)
+
     def _on_keep_all_batches(self):
+        mode, path = self._output_config()
+        labels = {0: "待删除文件夹", 1: "回收站", 2: path or "自定义路径"}
         total = 0
         for b in self._bm.all_batches():
             if b.status == 'done':
-                total += b.picker.keep_sharpest_only()
+                total += b.picker.keep_sharpest_only(output_mode=mode, custom_path=path)
         if total:
-            InfoBar.success("完成", f"共移动 {total} 张到「待删除」", duration=3000, parent=self)
+            InfoBar.success("完成", f"共移动 {total} 张到「{labels.get(mode, '待删除')}」", duration=3000, parent=self)
         else:
             InfoBar.warning("提示", "无可处理的批次", duration=2000, parent=self)
 
@@ -1457,7 +1578,8 @@ class MainWindow(MSFluentWindow):
         if count == 0:
             InfoBar.warning("提示", "历史已为空", duration=2000, parent=self)
             return
-        # 跳过正在处理的批次
+        # 先切走，再删导航项
+        self.switchTo(self.dashboard_page)
         skipped = 0
         for bid in list(self._bm.order):
             b = self._bm.get(bid)
@@ -1465,13 +1587,11 @@ class MainWindow(MSFluentWindow):
                 skipped += 1
                 continue
             self._bm.remove(bid)
-        # 清理导航栏中的批次项
         for bid, (page, _) in list(self._batch_pages.items()):
             if bid not in self._bm.batches:
                 self.removeInterface(page)
                 del self._batch_pages[bid]
         self.all_batches_page.refresh()
-        self.switchTo(self.dashboard_page)
         msg = f"已清除 {count - skipped} 个批次"
         if skipped:
             msg += f"，{skipped} 个处理中被跳过"
@@ -1492,15 +1612,16 @@ class MainWindow(MSFluentWindow):
 
 class ProcessWorker(QThread):
     progress = Signal(int, int, str); finished = Signal(list); error = Signal(str)
-    def __init__(self, picker, files, cs, cancel, manual_center=None, parent=None):
+    def __init__(self, picker, files, cs, cancel, manual_center=None, max_workers=4, parent=None):
         super().__init__(parent)
         self._picker = picker; self._files = files; self._cs = cs
-        self._cancel = cancel; self._mc = manual_center
+        self._cancel = cancel; self._mc = manual_center; self._mw = max_workers
     def run(self):
         try:
             r = self._picker.process_files(self._files,
                 progress_callback=lambda c, t, f: self.progress.emit(c, t, f),
-                cancel_flag=self._cancel.is_set, crop_size=self._cs, manual_center=self._mc)
+                cancel_flag=self._cancel.is_set, crop_size=self._cs, manual_center=self._mc,
+                max_workers=self._mw)
             if not self._cancel.is_set(): self.finished.emit(r)
         except Exception:
             import traceback; self.error.emit(traceback.format_exc())
@@ -1632,7 +1753,9 @@ def save_settings(data):
 
 def save_batches(bm):
     data = []
-    for b in bm.all_batches():
+    batches = bm.all_batches()
+    # 最多保留最近 30 个批次, 防止 JSON 无限膨胀
+    for b in batches[-30:]:
         results = []
         for r in b.results:
             entry = {
@@ -1644,7 +1767,7 @@ def save_batches(bm):
             rt = r.get('region')
             if rt is not None:
                 try:
-                    entry['thumb'] = region_to_base64(rt, 150)
+                    entry['thumb'] = region_to_base64(rt)
                 except Exception:
                     pass
             results.append(entry)
@@ -1679,8 +1802,7 @@ def main():
 
     app = QApplication(sys.argv)
     app.setStyleSheet("""
-        QComboBox QAbstractItemView { border: none; background: palette(base); outline: none; }
-        RoundMenu, RoundMenu QMenu { border: none; background: transparent; }
+        QComboBox QAbstractItemView { background: palette(window); border: none; outline: none; }
         QScrollBar:vertical { width: 8px; background: transparent; border: none; margin: 0; }
         QScrollBar::handle:vertical { background: #3a3a3e; border-radius: 4px; min-height: 30px; }
         QScrollBar::handle:vertical:hover { background: #5a5a5e; }
