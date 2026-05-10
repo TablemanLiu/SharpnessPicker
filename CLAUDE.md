@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 # 安装依赖
-pip install numpy rawpy pillow PySide6 PySide6-Fluent-Widgets
+pip install numpy rawpy pillow PyQt5 PyQt-Fluent-Widgets
 
 # 运行程序（主版本）
 python picker_new.py

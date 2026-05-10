@@ -7,3 +7,6 @@ test2/
 .claude/
 
 __pycache__/
+
+batches.json
+*.json

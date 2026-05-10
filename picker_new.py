@@ -4,15 +4,15 @@ import numpy as np
 from pathlib import Path
 from PIL import Image as PILImage
 
-from PySide6.QtWidgets import (
+from PyQt5.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QStackedWidget, QFrame, QLabel, QFileDialog, QPushButton,
     QGraphicsView, QGraphicsScene, QDialog, QScrollArea, QComboBox
 )
-from PySide6.QtCore import (
-    Qt, Signal, QThread, QTimer, QMimeData, QPoint, QSize, QRect, QEvent
+from PyQt5.QtCore import (
+    Qt, pyqtSignal, QThread, QTimer, QMimeData, QPoint, QSize, QRect, QRectF, QEvent
 )
-from PySide6.QtGui import (
+from PyQt5.QtGui import (
     QPixmap, QImage, QDrag, QColor, QFont, QIcon, QPen, QPalette
 )
 
@@ -22,7 +22,7 @@ from qfluentwidgets import (
     TitleLabel, BodyLabel, CaptionLabel, StrongBodyLabel, SubtitleLabel,
     SwitchButton, setThemeColor, MSFluentWindow, NavigationItemPosition,
     SettingCardGroup, SwitchSettingCard, ComboBoxSettingCard, RangeSettingCard,
-    HyperlinkCard, RoundMenu, Action
+    HyperlinkCard, RoundMenu, Action, isDarkTheme
 )
 from qfluentwidgets.common.config import OptionsConfigItem, RangeConfigItem, ConfigItem, OptionsValidator, RangeValidator
 
@@ -365,8 +365,8 @@ class BatchInfo:
             try:
                 path = app.property('notify_sound_path')
                 if path and os.path.exists(path):
-                    from PySide6.QtMultimedia import QSoundEffect
-                    from PySide6.QtCore import QUrl
+                    from PyQt5.QtMultimedia import QSoundEffect
+                    from PyQt5.QtCore import QUrl
                     eff = QSoundEffect()
                     eff.setSource(QUrl.fromLocalFile(path))
                     eff.setVolume(0.5)
@@ -463,9 +463,12 @@ class FullPreviewDialog(QDialog):
         self.resize(1200, 800)
         
         self.setWindowFlags(Qt.Window | Qt.WindowCloseButtonHint | Qt.WindowMaximizeButtonHint)
+        # 统一背景色：深色模式用深灰，浅色模式用白色
+        bg_color = "#1a1a1a" if isDarkTheme() else "#ffffff"
+        self.setStyleSheet(f"FullPreviewDialog {{ background: {bg_color}; }}")
         layout = QVBoxLayout(self); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(0)
         self.view = QGraphicsView()
-        self.view.setStyleSheet("border: none; background: #000;")
+        self.view.setStyleSheet("border: none; background: transparent;")
         self.view.setDragMode(QGraphicsView.ScrollHandDrag)
         self.view.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         layout.addWidget(self.view)
@@ -478,7 +481,7 @@ class FullPreviewDialog(QDialog):
             self._img_loaded = img is not None
             if self._img_loaded:
                 self._pix = QPixmap.fromImage(img)
-                self._scene.addPixmap(self._pix); self._scene.setSceneRect(self._pix.rect())
+                self._scene.addPixmap(self._pix); self._scene.setSceneRect(QRectF(self._pix.rect()))
                 self._draw_crop_indicator()
             else:
                 self._scene.addText("无法加载图片\n文件格式不支持或已损坏")
@@ -540,7 +543,7 @@ class FullPreviewDialog(QDialog):
         else:
             fx, fy = self._fp; half = max(self._cs // 2, 200)
             h, w = self._pix.height(), self._pix.width()
-            rect = QRect(max(0, fx - half), max(0, fy - half),
+            rect = QRectF(max(0, fx - half), max(0, fy - half),
                          min(w, fx + half) - max(0, fx - half),
                          min(h, fy + half) - max(0, fy - half))
             self.view.fitInView(rect, Qt.KeepAspectRatio)
@@ -552,8 +555,8 @@ class FullPreviewDialog(QDialog):
 # ═══════════════════════════════════════════════════════════════════════
 
 class RankingCard(CardWidget):
-    clicked = Signal(int)
-    orderChanged = Signal()
+    clicked = pyqtSignal(int)
+    orderChanged = pyqtSignal()
 
     def __init__(self, idx, result, thumb_px, results_ref, parent=None):
         super().__init__(parent)
@@ -665,7 +668,7 @@ class RankingCard(CardWidget):
             menu.addSeparator()
             menu.addAction(Action(FI.DELETE, "删除此照片"))
             menu.triggered.connect(lambda a: self._on_menu_action(a, path))
-        menu.exec(self.mapToGlobal(pos))
+        menu.exec_(self.mapToGlobal(pos))
 
     def _on_menu_action(self, action, path):
         if "定位" in action.text():
@@ -712,7 +715,7 @@ class RankingCard(CardWidget):
                 drag.setHotSpot(QPoint(grab.width() // 2, grab.height() // 2))
 
                 self._drag_start = None
-                drag.exec(Qt.MoveAction)
+                drag.exec_(Qt.MoveAction)
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasText():
@@ -722,7 +725,7 @@ class RankingCard(CardWidget):
                 return
             if src_idx != self.idx:
                 event.acceptProposedAction()
-                pos = event.position().x()
+                pos = event.pos().x()
                 self._show_indicator(on_left=(pos < self.width() / 2))
             else:
                 event.ignore()
@@ -735,7 +738,7 @@ class RankingCard(CardWidget):
                 return
             if src_idx != self.idx:
                 event.acceptProposedAction()
-                pos = event.position().x()
+                pos = event.pos().x()
                 self._show_indicator(on_left=(pos < self.width() / 2))
             else:
                 event.ignore()
@@ -756,7 +759,7 @@ class RankingCard(CardWidget):
         if src_idx == dst_idx:
             return
 
-        pos = event.position().x()
+        pos = event.pos().x()
         insert_before = pos < self.width() / 2
 
         if insert_before:
@@ -786,15 +789,17 @@ class RankingCard(CardWidget):
 # 排名页面
 # ═══════════════════════════════════════════════════════════════════════
 
-class RankingPage(QWidget):
-    backRequested = Signal()
-    keepRequested = Signal()
-    reprocessRequested = Signal()
-    clearRequested = Signal()
+class RankingPage(QFrame):
+    backRequested = pyqtSignal()
+    keepRequested = pyqtSignal()
+    reprocessRequested = pyqtSignal()
+    clearRequested = pyqtSignal()
     _user_cols = 0  # 0=auto, >0=用户手动设置的全局列数
+    _wheel_accum = 0  # 滚轮累积量，用于平滑步进
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setObjectName("RankingPage")
         self.results = []; self._thumb_px = 280
         self._cards = []
         self._cols = RankingPage._user_cols or 3
@@ -817,8 +822,9 @@ class RankingPage(QWidget):
         bar.addWidget(self.keep_btn)
         hint = CaptionLabel("拖拽卡片排序 · 点击图片预览 · Ctrl+滚轮切列数"); layout.addWidget(hint)
         self.scroll = ScrollArea(); self.scroll.setWidgetResizable(True)
-        self.scroll.setStyleSheet("QScrollArea { border: none; }")
+        self.scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
         self.grid_widget = QWidget()
+        self.grid_widget.setStyleSheet("background: transparent;")
         self.grid_layout = QGridLayout(self.grid_widget); self.grid_layout.setSpacing(12)
         self.grid_layout.setContentsMargins(0, 0, 0, 0); self.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.scroll.setWidget(self.grid_widget); layout.addWidget(self.scroll)
@@ -878,15 +884,21 @@ class RankingPage(QWidget):
             self._cards.append(card); self.grid_layout.addWidget(card, idx // cols, idx % cols)
 
     def _on_preview(self, idx):
-        r = self.results[idx]; FullPreviewDialog(r['path'], r['focus_point'], r.get('crop_size', 600), self).exec()
+        r = self.results[idx]; FullPreviewDialog(r['path'], r['focus_point'], r.get('crop_size', 600), self).exec_()
 
     def wheelEvent(self, event):
         if event.modifiers() & Qt.ControlModifier:
             if RankingPage._user_cols <= 0:
                 RankingPage._user_cols = self._cols
-            RankingPage._user_cols = max(1, min(10, RankingPage._user_cols + (-1 if event.angleDelta().y() > 0 else 1)))
-            self._cols = RankingPage._user_cols
-            self._build_grid()
+
+            # 使用累积量平滑缩放，滚动约 3 格才切换 1 列
+            RankingPage._wheel_accum += event.angleDelta().y()
+            if abs(RankingPage._wheel_accum) >= 360:
+                delta = -1 if RankingPage._wheel_accum > 0 else 1
+                RankingPage._user_cols = max(1, min(10, RankingPage._user_cols + delta))
+                RankingPage._wheel_accum = 0
+                self._cols = RankingPage._user_cols
+                self._build_grid()
         # 普通滚轮不触发滚动（已由 eventFilter 拦截）
 
     def resizeEvent(self, event):
@@ -903,11 +915,12 @@ class RankingPage(QWidget):
 # 主页（Dashboard）
 # ═══════════════════════════════════════════════════════════════════════
 
-class DashboardPage(QWidget):
-    processRequested = Signal(list)
+class DashboardPage(QFrame):
+    processRequested = pyqtSignal(list)
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setObjectName("DashboardPage")
         self._crop_size = 600; self._manual = False
         self._setup_ui()
 
@@ -971,8 +984,14 @@ class DashboardPage(QWidget):
         layout.addWidget(fmt, alignment=Qt.AlignCenter)
         layout.addStretch()  # 底部弹簧
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        # 强制在显示时触发布局刷新，解决启动时图标没有变大的问题
+        QTimer.singleShot(0, lambda: self.resizeEvent(None))
+
     def resizeEvent(self, event):
-        super().resizeEvent(event)
+        if event:
+            super().resizeEvent(event)
         w = max(400, int(self.width() * 0.6))
         h = max(300, int(self.width() * 0.42))
         self._main_card.setFixedWidth(w)
@@ -1012,13 +1031,14 @@ class DashboardPage(QWidget):
 # 全部批次页面
 # ═══════════════════════════════════════════════════════════════════════
 
-class AllBatchesPage(QWidget):
-    batchSelected = Signal(str)
-    keepAllRequested = Signal()
-    clearAllRequested = Signal()
+class AllBatchesPage(QFrame):
+    batchSelected = pyqtSignal(str)
+    keepAllRequested = pyqtSignal()
+    clearAllRequested = pyqtSignal()
 
     def __init__(self, batch_manager, parent=None):
         super().__init__(parent)
+        self.setObjectName("AllBatchesPage")
         self._bm = batch_manager
         self._card_w = 180  # 基准卡片宽度, Ctrl+滚轮 调整
         self._rebuild_timer = None
@@ -1037,8 +1057,9 @@ class AllBatchesPage(QWidget):
         layout.addLayout(bar)
 
         self.scroll = ScrollArea(); self.scroll.setWidgetResizable(True)
-        self.scroll.setStyleSheet("QScrollArea { border: none; }")
+        self.scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
         self._container = QWidget()
+        self._container.setStyleSheet("background: transparent;")
         self._grid = QGridLayout(self._container)
         self._grid.setSpacing(12); self._grid.setContentsMargins(0, 0, 0, 0)
         self._grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
@@ -1129,7 +1150,7 @@ class MainWindow(MSFluentWindow):
         self.setAcceptDrops(True)
         self.is_mica_enabled = True
         self.setMicaEffectEnabled(True)
-        self.setStyleSheet("background: transparent;")
+        # 移除强制样式，依靠 MSFluentWindow 的原生主题支持
         self.stackedWidget.setStyleSheet("background: transparent;")
         icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")
         if os.path.exists(icon_path):
@@ -1147,7 +1168,7 @@ class MainWindow(MSFluentWindow):
         nav = self.navigationInterface
 
         # TOP: Dashboard + All Batches
-        self.dashboard_page = QWidget(); self.dashboard_page.setObjectName("dashboard")
+        self.dashboard_page = QFrame(); self.dashboard_page.setObjectName("dashboard")
         self.addSubInterface(self.dashboard_page, FI.HOME, "快速开始", position=NavigationItemPosition.TOP)
 
         self.all_batches_page = AllBatchesPage(self._bm)
@@ -1158,13 +1179,13 @@ class MainWindow(MSFluentWindow):
         self.all_batches_page.clearAllRequested.connect(self._on_clear_all_batches)
 
         # BOTTOM: Settings, About, Help
-        self.settings_page = QWidget(); self.settings_page.setObjectName("settings")
+        self.settings_page = QFrame(); self.settings_page.setObjectName("settings")
         self.addSubInterface(self.settings_page, FI.SETTING, "设置", position=NavigationItemPosition.BOTTOM)
 
-        self.help_page = QWidget(); self.help_page.setObjectName("help")
+        self.help_page = QFrame(); self.help_page.setObjectName("help")
         self.addSubInterface(self.help_page, FI.HELP, "帮助", position=NavigationItemPosition.BOTTOM)
 
-        self.about_page = QWidget(); self.about_page.setObjectName("about")
+        self.about_page = QFrame(); self.about_page.setObjectName("about")
         self.addSubInterface(self.about_page, FI.INFO, "关于", position=NavigationItemPosition.BOTTOM)
 
     def _setup_pages(self):
@@ -1179,8 +1200,9 @@ class MainWindow(MSFluentWindow):
         # Settings page - 用 ScrollArea 包裹
         settings_scroll = ScrollArea()
         settings_scroll.setWidgetResizable(True)
-        settings_scroll.setStyleSheet("QScrollArea { border: none; }")
+        settings_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
         settings_inner = QWidget()
+        settings_inner.setStyleSheet("background: transparent;")
         sl = QVBoxLayout(settings_inner); sl.setContentsMargins(24, 20, 24, 20); sl.setSpacing(16)
         settings_scroll.setWidget(settings_inner)
         
@@ -1313,7 +1335,7 @@ class MainWindow(MSFluentWindow):
         al = QVBoxLayout(self.about_page); al.setContentsMargins(24, 16, 24, 16); al.setSpacing(12)
         al.addWidget(TitleLabel("ℹ️ 关于 SharpnessPicker"))
         al.addWidget(BodyLabel("从多张相似照片中自动挑选最清晰的一张。"))
-        al.addWidget(CaptionLabel("依赖: numpy, pillow, PySide6, qfluentwidgets" + (" + rawpy" if RAWPY_AVAILABLE else "")))
+        al.addWidget(CaptionLabel("依赖: numpy, pillow, PyQt5, qfluentwidgets" + (" + rawpy" if RAWPY_AVAILABLE else "")))
         al.addWidget(HyperlinkCard(
             "https://github.com/N0mad49/SharpnessPicker",
             "GitHub 仓库", FI.LINK, "查看源代码与更新", parent=self.about_page))
@@ -1322,8 +1344,9 @@ class MainWindow(MSFluentWindow):
         # Help page — 用 ScrollArea 包裹，小窗口时不裁剪
         help_scroll = ScrollArea()
         help_scroll.setWidgetResizable(True)
-        help_scroll.setStyleSheet("QScrollArea { border: none; }")
+        help_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
         help_inner = QWidget()
+        help_inner.setStyleSheet("background: transparent;")
         hl = QVBoxLayout(help_inner); hl.setContentsMargins(32, 20, 32, 20); hl.setSpacing(12)
         help_scroll.setWidget(help_inner)
 
@@ -1396,7 +1419,7 @@ class MainWindow(MSFluentWindow):
         manual_center = None
         if manual:
             dlg = ManualSelectDialog(supported[0], all_paths=supported, parent=self)
-            if dlg.exec() == QDialog.Accepted and dlg.result():
+            if dlg.exec_() == QDialog.Accepted and dlg.result():
                 cx, cy, side = dlg.result(); manual_center = (cx, cy)
                 if side >= 20: crop = side
             else: InfoBar.info("提示", "已取消手动框选", duration=2000, parent=self); self._dash.manual_switch.setChecked(False); return
@@ -1464,8 +1487,8 @@ class MainWindow(MSFluentWindow):
         QApplication.instance().setProperty('notify_sound_path', path)
         if path:  # 预览播放
             try:
-                from PySide6.QtMultimedia import QSoundEffect
-                from PySide6.QtCore import QUrl
+                from PyQt5.QtMultimedia import QSoundEffect
+                from PyQt5.QtCore import QUrl
                 eff = QSoundEffect()
                 eff.setSource(QUrl.fromLocalFile(path))
                 eff.setVolume(0.5)
@@ -1494,7 +1517,7 @@ class MainWindow(MSFluentWindow):
             InfoBar.warning("提示", "批次正在处理中，无法重新框选", duration=2000, parent=self)
             return
         dlg = ManualSelectDialog(b.files[0], all_paths=b.files, parent=self)
-        if dlg.exec() != QDialog.Accepted or not dlg.result():
+        if dlg.exec_() != QDialog.Accepted or not dlg.result():
             return
         cx, cy, side = dlg.result()
         b.manual_center = (cx, cy)
@@ -1611,7 +1634,7 @@ class MainWindow(MSFluentWindow):
 # ═══════════════════════════════════════════════════════════════════════
 
 class ProcessWorker(QThread):
-    progress = Signal(int, int, str); finished = Signal(list); error = Signal(str)
+    progress = pyqtSignal(int, int, str); finished = pyqtSignal(list); error = pyqtSignal(str)
     def __init__(self, picker, files, cs, cancel, manual_center=None, max_workers=4, parent=None):
         super().__init__(parent)
         self._picker = picker; self._files = files; self._cs = cs
@@ -1646,8 +1669,13 @@ class ManualSelectDialog(QDialog):
         self._pix = QPixmap.fromImage(qimg)
         self.setWindowTitle(f"框选比对区域 - {os.path.basename(image_path)}")
         self.setWindowFlags(Qt.Window | Qt.WindowCloseButtonHint | Qt.WindowMaximizeButtonHint)
+        
+        # 强制设置 Dialog 背景色
+        bg_color = "#202020" if isDarkTheme() else "#f3f3f3"
+        self.setStyleSheet(f"ManualSelectDialog {{ background: {bg_color}; }}")
+        
         layout = QVBoxLayout(self); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(0)
-        self.view = QGraphicsView(); self.view.setStyleSheet("border: none;")
+        self.view = QGraphicsView(); self.view.setStyleSheet("border: none; background: transparent;")
         self.view.setDragMode(QGraphicsView.NoDrag)
         self.view.setTransformationAnchor(QGraphicsView.AnchorUnderMouse); self.view.setMouseTracking(True)
         self._scene = QGraphicsScene(self); self.view.setScene(self._scene)
@@ -1691,11 +1719,11 @@ class ManualSelectDialog(QDialog):
 
     def _press(self, event):
         if event.button() == Qt.LeftButton:
-            self._sx, self._sy = self._to_img(event.position().toPoint()); self._ex, self._ey = self._sx, self._sy; self._render_rect()
+            self._sx, self._sy = self._to_img(event.pos()); self._ex, self._ey = self._sx, self._sy; self._render_rect()
 
     def _move(self, event):
         if event.buttons() & Qt.LeftButton and self._sx >= 0:
-            self._ex, self._ey = self._to_img(event.position().toPoint())
+            self._ex, self._ey = self._to_img(event.pos())
             dx, dy = self._ex - self._sx, self._ey - self._sy; side = max(abs(dx), abs(dy))
             self._ex = self._sx + (side if dx >= 0 else -side); self._ey = self._sy + (side if dy >= 0 else -side)
             self._ex = max(0, min(self._w - 1, self._ex)); self._ey = max(0, min(self._h - 1, self._ey)); self._render_rect()
@@ -1800,7 +1828,20 @@ def main():
     theme_map = {'dark': Theme.DARK, 'light': Theme.LIGHT, 'auto': Theme.AUTO}
     start_theme = theme_map.get(theme_str, Theme.AUTO)
 
+    # 启用高 DPI 缩放
+    QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+
     app = QApplication(sys.argv)
+    # 按屏幕 DPI 缩放字体，2K/4K 屏不会太小
+    screen = app.primaryScreen()
+    if screen:
+        dpi = screen.logicalDotsPerInch()
+        scale = max(1.0, dpi / 96.0)
+        font = app.font()
+        font.setPointSizeF(font.pointSizeF() * scale)
+        app.setFont(font)
     app.setStyleSheet("""
         QComboBox QAbstractItemView { background: palette(window); border: none; outline: none; }
         QScrollBar:vertical { width: 8px; background: transparent; border: none; margin: 0; }
@@ -1819,7 +1860,7 @@ def main():
     setTheme(start_theme); setThemeColor("#00ed64")
 
     # 开发者工具：Ctrl+Shift+D 切换组件名显示
-    from PySide6.QtCore import QObject as QObj
+    from PyQt5.QtCore import QObject as QObj
     _tip = QLabel()
     _tip.setWindowFlags(Qt.ToolTip | Qt.FramelessWindowHint)
     _tip.setStyleSheet("background: #00ed64; color: #000; font-size: 11px; padding: 2px 8px; border-radius: 4px;")
@@ -1830,7 +1871,7 @@ def main():
         def eventFilter(self, obj, event):
             if not _on[0]:
                 return False
-            if event.type() == QEvent.Type.Enter:
+            if event.type() == QEvent.Enter:
                 name = f"{type(obj).__name__}"
                 n = obj.objectName()
                 if n: name += f"#{n}"
@@ -1838,7 +1879,7 @@ def main():
                 g = obj.window().geometry() if obj.window() else QRect(0, 0, 0, 0)
                 _tip.move(g.right() - _tip.width() - 8, g.top() + 8)
                 _tip.setVisible(True)
-            elif event.type() == QEvent.Type.Leave:
+            elif event.type() == QEvent.Leave:
                 _tip.setVisible(False)
             return False
 
@@ -1849,7 +1890,8 @@ def main():
         _on[0] = not _on[0]
         if not _on[0]: _tip.setVisible(False)
 
-    from PySide6.QtGui import QShortcut, QKeySequence
+    from PyQt5.QtWidgets import QShortcut
+    from PyQt5.QtGui import QKeySequence
     window = MainWindow()
     window._settings = settings  # 传递设置给窗口
     window.show()
@@ -1942,7 +1984,7 @@ def main():
         save_settings(s)
     app.aboutToQuit.connect(on_quit)
 
-    sys.exit(app.exec())
+    sys.exit(app.exec_())
 
 if __name__ == "__main__":
     main()
