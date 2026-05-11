@@ -1777,11 +1777,13 @@ class ManualSelectDialog(FramelessDialog):
             dx, dy = self._ex - self._sx, self._ey - self._sy; side = max(abs(dx), abs(dy))
             self._ex = self._sx + (side if dx >= 0 else -side); self._ey = self._sy + (side if dy >= 0 else -side)
             self._ex = max(0, min(self._w - 1, self._ex)); self._ey = max(0, min(self._h - 1, self._ey)); self._render_rect()
+        QGraphicsView.mouseMoveEvent(self.view, event)  # 让 viewport 跟踪鼠标位置，AnchorUnderMouse 才能正确工作
 
     def _release(self, event): pass
 
     def _zoom(self, event):
-        self._zoomed = True; self.view.scale(*(1.15 if event.angleDelta().y() > 0 else 0.87 for _ in range(2)))
+        self.view.scale(*(1.15 if event.angleDelta().y() > 0 else 0.87 for _ in range(2)))
+        self._zoomed = True
 
     def _next_image(self):
         self._path_idx = (self._path_idx + 1) % len(self._paths); self._cur_path = self._paths[self._path_idx]; self._reload()
