@@ -844,14 +844,12 @@ class RankingPage(QFrame):
 
         layout = QVBoxLayout(self); layout.setContentsMargins(24, 16, 24, 16); layout.setSpacing(12)
         bar = QHBoxLayout(); bar.setSpacing(8)
-        self.top_lbl = TitleLabel("📸 排名")
-        _f = self.top_lbl.font(); _f.setStyleStrategy(QFont.PreferNoShaping)
-        self.top_lbl.setFont(_f)
+        self.top_lbl = TitleLabel("排名")
         bar.addWidget(self.top_lbl); bar.addStretch()
-        self.reprocess_btn = PushButton("🔄 重新框选")
+        self.reprocess_btn = PushButton("重新框选"); self.reprocess_btn.setIcon(FI.ROTATE.icon())
         self.reprocess_btn.clicked.connect(self.reprocessRequested.emit)
         bar.addWidget(self.reprocess_btn)
-        self.clear_btn = PushButton("🗑️ 清除此组图")
+        self.clear_btn = PushButton("清除此组图"); self.clear_btn.setIcon(FI.DELETE.icon())
         self.clear_btn.clicked.connect(self.clearRequested.emit)
         bar.addWidget(self.clear_btn)
         self.keep_btn = PrimaryPushButton("仅保留最清晰")
@@ -877,7 +875,7 @@ class RankingPage(QFrame):
         while self.grid_layout.count():
             item = self.grid_layout.takeAt(0)
             if item.widget(): item.widget().setParent(None)
-        self.top_lbl.setText("📸 排名 · 处理中...")
+        self.top_lbl.setText("排名 · 处理中...")
 
     def set_results(self, results):
         self.results = results; self._cols = self._auto_cols(); self._build_grid()
@@ -926,7 +924,7 @@ class RankingPage(QFrame):
             if item.widget(): item.widget().setParent(None)
         bw = max(300, self.scroll.viewport().width() if self.scroll.viewport() else 800)
         self._thumb_px = max(140, (bw - (cols - 1) * 12) // cols - 36)
-        r0 = self.results[0]; self.top_lbl.setText(f"📸 排名 · {n} 张 · 冠军: {r0['name']}")
+        r0 = self.results[0]; self.top_lbl.setText(f"排名 · {n} 张 · 冠军: {r0['name']}")
         for idx, r in enumerate(self.results):
             card = RankingCard(idx, r, self._thumb_px, self.results)
             card.clicked.connect(self._on_preview); card.orderChanged.connect(self._build_grid)
@@ -993,6 +991,7 @@ class DashboardPage(QFrame):
         dl = QVBoxLayout(self.drop); dl.setAlignment(Qt.AlignCenter); dl.setSpacing(8)
         self._drop_icon = BodyLabel("📷")
         self._drop_icon.setStyleSheet("font-size: 56px;")
+
         dl.addWidget(self._drop_icon, alignment=Qt.AlignCenter)
         dl.addWidget(BodyLabel("拖拽照片或点击下方按钮"), alignment=Qt.AlignCenter)
         self.drop.dragEnterEvent = lambda e: e.acceptProposedAction() if e.mimeData().hasUrls() else None
@@ -1017,7 +1016,7 @@ class DashboardPage(QFrame):
         br = QHBoxLayout(); br.setAlignment(Qt.AlignCenter); br.setSpacing(16)
         self.select_btn = PrimaryPushButton("📁 选择照片文件"); self.select_btn.setMinimumWidth(240)
         self.select_btn.clicked.connect(self._select); br.addWidget(self.select_btn)
-        self.cancel_btn = PushButton("✕ 取消处理"); self.cancel_btn.setVisible(False); self.cancel_btn.setMinimumWidth(140)
+        self.cancel_btn = PushButton("取消处理"); self.cancel_btn.setIcon(FI.CANCEL.icon()); self.cancel_btn.setVisible(False); self.cancel_btn.setMinimumWidth(140)
         br.addWidget(self.cancel_btn); cl.addLayout(br)
 
         # 进度
@@ -1028,8 +1027,13 @@ class DashboardPage(QFrame):
 
         layout.addWidget(card, alignment=Qt.AlignCenter)
         layout.addSpacing(8)
+        from PyQt5.QtWidgets import QGraphicsOpacityEffect  # 放在文件顶部导入区
+
         fmt = CaptionLabel("支持 JPG · PNG · ARW · CR2 · NEF · RAF · DNG 格式")
-        fmt.setStyleSheet("color: rgba(136,136,154,0.4);")
+        fmt.setStyleSheet("color: #88889a;")  # 灰色，不用 alpha
+        opacity_effect = QGraphicsOpacityEffect()
+        opacity_effect.setOpacity(0.4)  # 40% 不透明
+        fmt.setGraphicsEffect(opacity_effect)
         layout.addWidget(fmt, alignment=Qt.AlignCenter)
         layout.addStretch()  # 底部弹簧
 
@@ -1062,7 +1066,7 @@ class DashboardPage(QFrame):
         self.select_btn.setVisible(not active); self.cancel_btn.setVisible(active)
         self.progress.setVisible(active); self.progress_lbl.setVisible(active)
         if active:
-            self.cancel_btn.setEnabled(True); self.cancel_btn.setText("✕ 取消处理")
+            self.cancel_btn.setEnabled(True); self.cancel_btn.setText("取消处理")
         else:
             self.progress.setValue(0); self.progress_lbl.setText("")
 
@@ -1095,11 +1099,10 @@ class AllBatchesPage(QFrame):
 
         # 标题栏 + 按钮
         bar = QHBoxLayout()
-        _tl = TitleLabel("📂 全部历史")
-        _f = _tl.font(); _f.setStyleStrategy(QFont.PreferNoShaping); _tl.setFont(_f)
+        _tl = TitleLabel("全部历史")
         bar.addWidget(_tl)
         bar.addStretch()
-        self._clear_btn = PushButton("🗑️ 清除所有历史")
+        self._clear_btn = PushButton("清除所有历史"); self._clear_btn.setIcon(FI.DELETE.icon())
         self._clear_btn.clicked.connect(self.clearAllRequested.emit)
         bar.addWidget(self._clear_btn)
         self._keep_all_btn = PrimaryPushButton("全部仅保留最清晰")
@@ -1153,10 +1156,10 @@ class AllBatchesPage(QFrame):
             self._grid.addWidget(self._empty_lbl, 0, 0)
             return
         cols = self._auto_cols()
-        thumb_s = max(60, self._card_w - 80)
+        thumb_s = max(80, self._card_w - 40)
         for i, b in enumerate(batches):
-            card = CardWidget(); card.setFixedSize(self._card_w, self._card_w + 20)
-            cv = QVBoxLayout(card); cv.setContentsMargins(6, 6, 6, 6); cv.setSpacing(3)
+            card = CardWidget(); card.setFixedSize(self._card_w, self._card_w + 54)
+            cv = QVBoxLayout(card); cv.setContentsMargins(18, 18, 18, 8); cv.setSpacing(4)
             icons = {"done": "✅", "processing": "🔄", "error": "❌", "pending": "⏳"}
             cv.addWidget(self._thumb(b, thumb_s), alignment=Qt.AlignCenter)
             cv.addWidget(StrongBodyLabel(f"{icons.get(b.status, '📷')} {b.name}"))
@@ -1260,8 +1263,7 @@ class MainWindow(MSFluentWindow):
         outer = QVBoxLayout(self.settings_page); outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(settings_scroll)
 
-        _tl = TitleLabel("⚙️ 设置")
-        _f = _tl.font(); _f.setStyleStrategy(QFont.PreferNoShaping); _tl.setFont(_f)
+        _tl = TitleLabel("设置")
         sl.addWidget(_tl)
         sl.addSpacing(4)
 
@@ -1393,8 +1395,7 @@ class MainWindow(MSFluentWindow):
         # About page
         
         al = QVBoxLayout(self.about_page); al.setContentsMargins(24, 16, 24, 16); al.setSpacing(12)
-        _tl = TitleLabel("ℹ️ 关于 SharpnessPicker")
-        _f = _tl.font(); _f.setStyleStrategy(QFont.PreferNoShaping); _tl.setFont(_f)
+        _tl = TitleLabel("关于 SharpnessPicker")
         al.addWidget(_tl)
         al.addWidget(BodyLabel("从多张相似照片中自动挑选最清晰的一张。"))
         al.addWidget(HyperlinkCard(
@@ -1414,7 +1415,7 @@ class MainWindow(MSFluentWindow):
         outer_hl = QVBoxLayout(self.help_page); outer_hl.setContentsMargins(0, 0, 0, 0)
         outer_hl.addWidget(help_scroll)
 
-        hl.addWidget(TitleLabel("🧭 操作指南"))
+        hl.addWidget(TitleLabel("操作指南"))
         hl.addSpacing(8)
 
         sections = [
