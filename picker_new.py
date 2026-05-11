@@ -249,7 +249,10 @@ class RawSharpnessPicker:
     def _process_one(self, file_path, manual_center, crop_size):
         try:
             et = self._run_exiftool(file_path)
+            exif_ok = False
             focus_point = manual_center if manual_center else self._exiftool_focus(file_path, et_data=et)
+            if focus_point is not None:
+                exif_ok = True
             need_grid = (focus_point is None)
             rgb = self._load_rgb(file_path) if need_grid else None
             if need_grid: focus_point = self._grid_search_sharpest(file_path, rgb=rgb)
@@ -259,7 +262,7 @@ class RawSharpnessPicker:
             return {'path': file_path, 'name': os.path.basename(file_path),
                     'focus_point': focus_point, 'exif_info': exif_info,
                     'sharpness': sharpness, 'region': region,
-                    'crop_size': crop_size}
+                    'crop_size': crop_size, 'exif_success': exif_ok}
         except Exception:
             return {'path': file_path, 'name': os.path.basename(file_path),
                     'focus_point': (0, 0), 'exif_info': {},
@@ -340,6 +343,7 @@ class BatchInfo:
         self.picker = RawSharpnessPicker()
         self.timestamp = time.time()
         self.error_msg = ""
+        self.kept = False  # 是否已执行「仅保留最清晰」
         self._cancel = threading.Event()
         self._worker = None
 
@@ -425,6 +429,7 @@ class BatchManager:
         info.status = data.get('status', 'done')
         info.timestamp = data.get('timestamp', time.time())
         info.error_msg = data.get('error_msg', '')
+        info.kept = data.get('kept', False)
         info.manual_center = tuple(data['manual_center']) if data.get('manual_center') else None
         # 恢复结果（含 base64 缩略图）
         for r in data.get('results', []):
@@ -437,7 +442,7 @@ class BatchManager:
                 'focus_point': tuple(r['focus_point']) if r.get('focus_point') else (0, 0),
                 'sharpness': r.get('sharpness', 0),
                 'crop_size': r.get('crop_size', 600),
-                'region': region, 'exif_info': {},
+                'region': region, 'exif_success': r.get('exif_success', False), 'exif_info': {},
             })
         # 用冠军缩略图生成批次缩略图
         if info.results and info.results[0].get('region') is not None:
@@ -637,8 +642,8 @@ class RankingCard(CardWidget):
 
         ei = result.get('exif_info', {})
         fp = result['focus_point']
-        # Sony: FocusLocation = "iw ih fx fy"
         loc = ei.get('FocusLocation', '')
+        exif_success = result.get('exif_success', False)
         if loc and isinstance(loc, str) and len(loc.strip().split()) >= 4:
             parts = loc.strip().split()
             ls = f"焦点 EXIF ({parts[2]},{parts[3]})"
@@ -649,8 +654,10 @@ class RankingCard(CardWidget):
         elif ei.get('AFPointsInFocus'):
             afp = str(ei['AFPointsInFocus'])
             ls = f"网格 ({fp[0]},{fp[1]}) [{afp[:20]}]"
+        elif exif_success:
+            ls = f"EXIF ({fp[0]},{fp[1]})"
         else:
-            ls = f"网格 ({fp[0]},{fp[1]})"
+            ls = f"⚠ EXIF失败 ({fp[0]},{fp[1]})"
         fl = CaptionLabel(ls)
         view.addWidget(fl)
 
@@ -831,10 +838,11 @@ class RankingPage(QFrame):
         self.clear_btn = PushButton("🗑️ 清除此组图")
         self.clear_btn.clicked.connect(self.clearRequested.emit)
         bar.addWidget(self.clear_btn)
-        layout.addLayout(bar)
         self.keep_btn = PrimaryPushButton("仅保留最清晰")
+        self.keep_btn.setFixedHeight(36)
         self.keep_btn.clicked.connect(self.keepRequested.emit)
         bar.addWidget(self.keep_btn)
+        layout.addLayout(bar)
         hint = CaptionLabel("拖拽卡片排序 · 点击图片预览 · Ctrl+滚轮切列数"); layout.addWidget(hint)
         self.scroll = ScrollArea(); self.scroll.setWidgetResizable(True)
         self.scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
@@ -857,6 +865,16 @@ class RankingPage(QFrame):
 
     def set_results(self, results):
         self.results = results; self._cols = self._auto_cols(); self._build_grid()
+        self._update_keep_btn()
+
+    def _update_keep_btn(self):
+        kept = getattr(getattr(self, 'batch', None), 'kept', False)
+        if kept:
+            self.keep_btn.setText("已成功移除")
+            self.keep_btn.setEnabled(False)
+        else:
+            self.keep_btn.setText("仅保留最清晰")
+            self.keep_btn.setEnabled(True)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1281,6 +1299,12 @@ class MainWindow(MSFluentWindow):
             FI.SPEED_HIGH, "并发任务数", "同时处理的照片数量（越高越快但占内存）",
             workers, settings_inner)
         processing_group.addSettingCard(self._workers_card)
+        exif_opts = ["自动网格搜索", "手动框选"]
+        self._exif_fail_card = ComboBoxSettingCard(
+            OptionsConfigItem("Processing", "ExifFallback", "自动网格搜索", OptionsValidator(exif_opts)),
+            FI.SEARCH, "EXIF 提取失败时", "自动用网格搜索定位；或改为手动框选并重新处理",
+            exif_opts, settings_inner)
+        processing_group.addSettingCard(self._exif_fail_card)
         sl.addWidget(processing_group)
 
         # ── 输出 ──
@@ -1417,6 +1441,7 @@ class MainWindow(MSFluentWindow):
         ranking.keepRequested.connect(lambda: self._on_keep_batch(batch_id))
         ranking.reprocessRequested.connect(lambda: self._on_reprocess_batch(batch_id))
         ranking.clearRequested.connect(lambda: self._on_clear_batch(batch_id))
+        ranking.batch = self._bm.get(batch_id)  # 让 RankingPage 能访问 batch 状态
         pl = QVBoxLayout(page); pl.setContentsMargins(0, 0, 0, 0); pl.addWidget(ranking)
         self.addSubInterface(page, FI.PHOTO, name, position=NavigationItemPosition.SCROLL)
         self._batch_pages[batch_id] = (page, ranking)
@@ -1456,6 +1481,14 @@ class MainWindow(MSFluentWindow):
             if bid in self._batch_pages:
                 _, ranking = self._batch_pages[bid]; ranking.set_results(results)
             self.all_batches_page.refresh()
+            # EXIF 失败提示
+            failed = [r for r in results if not r.get('exif_success', True) and not r.get('error')]
+            if failed and self._exif_fail_card.comboBox.currentIndex() == 0:
+                InfoBar.warning("EXIF", f"{len(failed)} 张照片未提取到 EXIF 对焦点，已使用网格搜索替代",
+                               duration=4000, parent=self)
+            if failed and self._exif_fail_card.comboBox.currentIndex() == 1:
+                from PyQt5.QtCore import QTimer as _Qtimer
+                _Qtimer.singleShot(300, lambda: self._on_manual_for_exif_fail(bid, failed))
             if self._jump_card.switchButton.isChecked():
                 self._on_batch_selected(bid)
         def on_error(bid, msg):
@@ -1466,6 +1499,27 @@ class MainWindow(MSFluentWindow):
 
         mw = int(self._workers_card.comboBox.currentText())
         batch.start(on_progress, on_done, on_error, max_workers=mw)
+
+    def _on_manual_for_exif_fail(self, bid, failed_results):
+        if not failed_results: return
+        dlg = ManualSelectDialog(failed_results[0]['path'], parent=self)
+        if dlg.exec_() == QDialog.Accepted and dlg.result():
+            cx, cy = dlg.result()
+            b = self._bm.get(bid)
+            if b:
+                b.manual_center = (cx, cy)
+                self._on_reprocess_batch(bid)
+        elif len(failed_results) > 1:
+            for r in failed_results[1:]:
+                dlg = ManualSelectDialog(r['path'], parent=self)
+                if dlg.exec_() not in (QDialog.Accepted,) or not dlg.result():
+                    break
+                cx, cy = dlg.result()
+                b = self._bm.get(bid)
+                if b:
+                    b.manual_center = (cx, cy)
+                    self._on_reprocess_batch(bid)
+                    break
 
     def _on_cancel_current(self):
         self._dash.set_processing(False)
@@ -1581,7 +1635,11 @@ class MainWindow(MSFluentWindow):
         mode, path = self._output_config()
         labels = {0: "待删除文件夹", 1: "回收站", 2: path or "自定义路径"}
         n = b.picker.keep_sharpest_only(output_mode=mode, custom_path=path)
-        if n: InfoBar.success("完成", f"已移动 {n} 张到「{labels.get(mode, '待删除')}」", duration=3000, parent=self)
+        if n:
+            b.kept = True
+            if batch_id in self._batch_pages:
+                _, ranking = self._batch_pages[batch_id]; ranking._update_keep_btn()
+            InfoBar.success("完成", f"已移动 {n} 张到「{labels.get(mode, '待删除')}」", duration=3000, parent=self)
         else: InfoBar.warning("提示", "无照片需移动", duration=2000, parent=self)
 
     def _on_clear_batch(self, batch_id):
@@ -1855,6 +1913,7 @@ def save_batches(bm):
                 'focus_point': list(r['focus_point']) if r.get('focus_point') else [0, 0],
                 'sharpness': r.get('sharpness', 0),
                 'crop_size': r.get('crop_size', 600),
+                'exif_success': r.get('exif_success', False),
             }
             rt = r.get('region')
             if rt is not None:
@@ -1868,7 +1927,7 @@ def save_batches(bm):
             'crop_size': b.crop_size,
             'manual_center': list(b.manual_center) if b.manual_center else None,
             'status': b.status, 'timestamp': b.timestamp,
-            'error_msg': b.error_msg, 'results': results,
+            'error_msg': b.error_msg, 'kept': b.kept, 'results': results,
         })
     try:
         with open(BATCHES_FILE, 'w', encoding='utf-8') as f:
