@@ -106,19 +106,30 @@ def move_to_recycle_bin(file_path):
 class RawSharpnessPicker:
     def __init__(self):
         self.results = []
-        self._rgb_cache = (None, None)
 
     def _find_exiftool(self):
-        # 只查找程序同目录及子文件夹下的 exiftool
-        if getattr(sys, 'frozen', False):
-            d = os.path.dirname(sys.executable)
-        else:
-            d = os.path.dirname(os.path.abspath(__file__))
+        # 1) PyInstaller --onefile 解压目录（打包进 EXE 内的）
+        if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
+            meipass = sys._MEIPASS
+            for exe_name in ['exiftool.exe', 'exiftool(-k).exe']:
+                exe = os.path.join(meipass, exe_name)
+                if os.path.exists(exe):
+                    return exe
+            # 子目录（——add-data "exiftool-13.58_64;exiftool-13.58_64"）
+            for entry in os.listdir(meipass):
+                sub = os.path.join(meipass, entry)
+                if os.path.isdir(sub):
+                    for exe_name in ['exiftool.exe', 'exiftool(-k).exe']:
+                        exe = os.path.join(sub, exe_name)
+                        if os.path.exists(exe):
+                            return exe
+        # 2) 程序同目录
+        d = os.path.dirname(sys.executable if getattr(sys, 'frozen', False) else os.path.abspath(__file__))
         for exe_name in ['exiftool.exe', 'exiftool(-k).exe']:
             local = os.path.join(d, exe_name)
             if os.path.exists(local):
                 return local
-        # 搜索子目录（如 exiftool-13.58_64/）
+        # 3) 程序同目录的子目录
         if os.path.isdir(d):
             for entry in os.listdir(d):
                 sub = os.path.join(d, entry)
@@ -500,7 +511,8 @@ class FullPreviewDialog(FramelessDialog):
         self._scene = QGraphicsScene(self); self.view.setScene(self._scene)
         if not os.path.exists(image_path):
             self._img_loaded = False
-            self._scene.addText("📁 文件已移动或删除\n无法预览")
+            t = self._scene.addText("📁 文件已移动或删除\n无法预览")
+            if t: t.setFont(QFont("Segoe UI", 20))
         else:
             img = self._load_image(image_path)
             self._img_loaded = img is not None
@@ -511,7 +523,8 @@ class FullPreviewDialog(FramelessDialog):
                 self._draw_crop_indicator()
                 QTimer.singleShot(0, lambda: self.view.fitInView(self._scene.sceneRect(), Qt.KeepAspectRatio))
             else:
-                self._scene.addText("无法加载图片\n文件格式不支持或已损坏")
+                t = self._scene.addText("无法加载图片\n文件格式不支持或已损坏")
+                if t: t.setFont(QFont("Segoe UI", 20))
         bar = QHBoxLayout(); bar.setContentsMargins(8, 4, 8, 4); bar.setSpacing(8)
         self._mode = "fit"
         bar.addStretch()
@@ -831,8 +844,11 @@ class RankingPage(QFrame):
 
         layout = QVBoxLayout(self); layout.setContentsMargins(24, 16, 24, 16); layout.setSpacing(12)
         bar = QHBoxLayout(); bar.setSpacing(8)
-        self.top_lbl = TitleLabel("📸 排名"); bar.addWidget(self.top_lbl); bar.addStretch()
-        self.reprocess_btn = PushButton("✏️ 重新框选")
+        self.top_lbl = TitleLabel("📸 排名")
+        _f = self.top_lbl.font(); _f.setStyleStrategy(QFont.PreferNoShaping)
+        self.top_lbl.setFont(_f)
+        bar.addWidget(self.top_lbl); bar.addStretch()
+        self.reprocess_btn = PushButton("🔄 重新框选")
         self.reprocess_btn.clicked.connect(self.reprocessRequested.emit)
         bar.addWidget(self.reprocess_btn)
         self.clear_btn = PushButton("🗑️ 清除此组图")
@@ -1079,7 +1095,9 @@ class AllBatchesPage(QFrame):
 
         # 标题栏 + 按钮
         bar = QHBoxLayout()
-        bar.addWidget(TitleLabel("📂 全部历史"))
+        _tl = TitleLabel("📂 全部历史")
+        _f = _tl.font(); _f.setStyleStrategy(QFont.PreferNoShaping); _tl.setFont(_f)
+        bar.addWidget(_tl)
         bar.addStretch()
         self._clear_btn = PushButton("🗑️ 清除所有历史")
         self._clear_btn.clicked.connect(self.clearAllRequested.emit)
@@ -1141,7 +1159,7 @@ class AllBatchesPage(QFrame):
             cv = QVBoxLayout(card); cv.setContentsMargins(6, 6, 6, 6); cv.setSpacing(3)
             icons = {"done": "✅", "processing": "🔄", "error": "❌", "pending": "⏳"}
             cv.addWidget(self._thumb(b, thumb_s), alignment=Qt.AlignCenter)
-            cv.addWidget(StrongBodyLabel(f"{icons.get(b.status, '❓')} {b.name}"))
+            cv.addWidget(StrongBodyLabel(f"{icons.get(b.status, '📷')} {b.name}"))
             cv.addWidget(CaptionLabel(f"{len(b.files)} 张 · {time.strftime('%H:%M', time.localtime(b.timestamp))}"))
             if b.status == "done" and b.results:
                 cv.addWidget(CaptionLabel(f"冠军: {b.results[0]['name'][:20]} · {b.results[0]['sharpness']:.1f}"))
@@ -1242,7 +1260,9 @@ class MainWindow(MSFluentWindow):
         outer = QVBoxLayout(self.settings_page); outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(settings_scroll)
 
-        sl.addWidget(TitleLabel("⚙️ 设置"))
+        _tl = TitleLabel("⚙️ 设置")
+        _f = _tl.font(); _f.setStyleStrategy(QFont.PreferNoShaping); _tl.setFont(_f)
+        sl.addWidget(_tl)
         sl.addSpacing(4)
 
         import winsound
@@ -1373,9 +1393,10 @@ class MainWindow(MSFluentWindow):
         # About page
         
         al = QVBoxLayout(self.about_page); al.setContentsMargins(24, 16, 24, 16); al.setSpacing(12)
-        al.addWidget(TitleLabel("ℹ️ 关于 SharpnessPicker"))
+        _tl = TitleLabel("ℹ️ 关于 SharpnessPicker")
+        _f = _tl.font(); _f.setStyleStrategy(QFont.PreferNoShaping); _tl.setFont(_f)
+        al.addWidget(_tl)
         al.addWidget(BodyLabel("从多张相似照片中自动挑选最清晰的一张。"))
-        al.addWidget(CaptionLabel("依赖: numpy, pillow, PyQt5, qfluentwidgets" + (" + rawpy" if RAWPY_AVAILABLE else "")))
         al.addWidget(HyperlinkCard(
             "https://github.com/N0mad49/SharpnessPicker",
             "GitHub 仓库", FI.LINK, "查看源代码与更新", parent=self.about_page))
