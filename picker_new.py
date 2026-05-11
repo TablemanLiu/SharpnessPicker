@@ -22,7 +22,7 @@ from qfluentwidgets import (
     TitleLabel, BodyLabel, CaptionLabel, StrongBodyLabel, SubtitleLabel,
     SwitchButton, setThemeColor, MSFluentWindow, NavigationItemPosition, MSFluentTitleBar,
     SettingCardGroup, SwitchSettingCard, ComboBoxSettingCard, RangeSettingCard,
-    HyperlinkCard, RoundMenu, Action, isDarkTheme
+    HyperlinkCard, RoundMenu, Action, isDarkTheme, LineEdit
 )
 from qframelesswindow import FramelessDialog
 from qfluentwidgets.common.config import OptionsConfigItem, RangeConfigItem, ConfigItem, OptionsValidator, RangeValidator
@@ -1317,8 +1317,9 @@ class MainWindow(MSFluentWindow):
         output_group.addSettingCard(self._output_card)
         self._output_path_row = QHBoxLayout()
         self._output_path_lbl = BodyLabel("自定义路径")
-        self._output_path_edit = QLabel("未选择")
-        self._output_path_edit.setStyleSheet("background: palette(base); border-radius: 4px; padding: 4px 8px;")
+        self._output_path_edit = LineEdit(self)
+        self._output_path_edit.setText("未选择")
+        self._output_path_edit.setReadOnly(True)
         self._output_path_btn = PushButton("浏览...")
         self._output_path_btn.clicked.connect(self._on_browse_output_path)
         self._output_path_row.addWidget(self._output_path_lbl)
@@ -1573,7 +1574,6 @@ class MainWindow(MSFluentWindow):
         path = QFileDialog.getExistingDirectory(self, "选择目标文件夹")
         if path:
             self._output_path_edit.setText(path)
-            self._output_path_edit.setStyleSheet("background: palette(base); border-radius: 4px; padding: 4px 8px;")
 
     def _on_batch_selected(self, batch_id):
         if batch_id in self._batch_pages:
