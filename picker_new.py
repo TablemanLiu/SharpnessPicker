@@ -461,6 +461,11 @@ class FullPreviewDialog(FramelessDialog):
         super().__init__(parent)
         title_bar = MSFluentTitleBar(self)
         title_bar.setFixedHeight(35)
+        title_bar.maxBtn.hide()
+        title_bar.maxBtn.setDisabled(True)
+        title_bar.minBtn.hide()
+        title_bar.minBtn.setDisabled(True)
+        title_bar.setDoubleClickEnabled(False)
         self.setTitleBar(title_bar)
         self.setWindowTitle(f"预览 - {os.path.basename(image_path)}")
         self._fp = focus_point; self._cs = crop_size
@@ -1670,6 +1675,11 @@ class ManualSelectDialog(FramelessDialog):
 
         title_bar = MSFluentTitleBar(self)
         title_bar.setFixedHeight(35)
+        title_bar.maxBtn.hide()
+        title_bar.maxBtn.setDisabled(True)
+        title_bar.minBtn.hide()
+        title_bar.minBtn.setDisabled(True)
+        title_bar.setDoubleClickEnabled(False)
         self.setTitleBar(title_bar)
         self.setWindowTitle(f"框选比对区域 - {os.path.basename(image_path)}")
 
@@ -1706,9 +1716,11 @@ class ManualSelectDialog(FramelessDialog):
         else:
             self.resize(1000, 700)
 
+
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 35, 0, 0)
+        layout.setContentsMargins(0, 0, 0, 0)  # 顶部边距为0
         layout.setSpacing(0)
+        layout.addWidget(title_bar)  # 显式添加标题栏到布局
         self.view = QGraphicsView()
         self.view.setStyleSheet("border: none; background: transparent;")
         self.view.setDragMode(QGraphicsView.NoDrag)
