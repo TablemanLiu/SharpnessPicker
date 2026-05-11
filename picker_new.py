@@ -462,8 +462,8 @@ class FullPreviewDialog(FramelessDialog):
         title_bar = MSFluentTitleBar(self)
         title_bar.setFixedHeight(35)
         self.setTitleBar(title_bar)
-        self._fp = focus_point; self._cs = crop_size
         self.setWindowTitle(f"预览 - {os.path.basename(image_path)}")
+        self._fp = focus_point; self._cs = crop_size
 
         is_mica = True
         if parent and hasattr(parent.window(), "is_mica_enabled"):
@@ -481,7 +481,7 @@ class FullPreviewDialog(FramelessDialog):
         else:
             self.resize(1200, 800)
 
-        layout = QVBoxLayout(self); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(0)
+        layout = QVBoxLayout(self); layout.setContentsMargins(0, 35, 0, 0); layout.setSpacing(0)
         self.view = QGraphicsView()
         self.view.setStyleSheet("border: none; background: transparent;")
         self.view.setDragMode(QGraphicsView.ScrollHandDrag)
@@ -496,8 +496,10 @@ class FullPreviewDialog(FramelessDialog):
             self._img_loaded = img is not None
             if self._img_loaded:
                 self._pix = QPixmap.fromImage(img)
-                self._scene.addPixmap(self._pix); self._scene.setSceneRect(QRectF(self._pix.rect()))
+                self._scene.addPixmap(self._pix)
+                self._scene.setSceneRect(QRectF(self._pix.rect()))
                 self._draw_crop_indicator()
+                QTimer.singleShot(0, lambda: self.view.fitInView(self._scene.sceneRect(), Qt.KeepAspectRatio))
             else:
                 self._scene.addText("无法加载图片\n文件格式不支持或已损坏")
         bar = QHBoxLayout(); bar.setContentsMargins(8, 4, 8, 4); bar.setSpacing(8)
@@ -510,17 +512,11 @@ class FullPreviewDialog(FramelessDialog):
         self._update_zoom_btns()
         bar.addWidget(CaptionLabel("滚轮缩放 · 拖拽平移 · ESC 关闭"))
         bar.addStretch(); layout.addLayout(bar)
-        self._fitted = False
         self.view.wheelEvent = self._wheel_zoom
+        title_bar.raise_()  # 确保标题栏在最顶层
 
     def _wheel_zoom(self, event):
         self.view.scale(*(1.15 if event.angleDelta().y() > 0 else 0.87 for _ in range(2)))
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        if not self._fitted and self._img_loaded:
-            self._fitted = True
-            QTimer.singleShot(50, lambda: self.view.fitInView(self._scene.sceneRect(), Qt.KeepAspectRatio))
 
     def _load_image(self, image_path):
         try:
@@ -1671,9 +1667,11 @@ class ProcessWorker(QThread):
 class ManualSelectDialog(FramelessDialog):
     def __init__(self, image_path, all_paths=None, rgb=None, parent=None):
         super().__init__(parent)
+
         title_bar = MSFluentTitleBar(self)
         title_bar.setFixedHeight(35)
         self.setTitleBar(title_bar)
+        self.setWindowTitle(f"框选比对区域 - {os.path.basename(image_path)}")
 
         is_mica = True
         if parent and hasattr(parent.window(), "is_mica_enabled"):
@@ -1686,44 +1684,67 @@ class ManualSelectDialog(FramelessDialog):
             self.setAttribute(Qt.WA_TranslucentBackground, False)
             bg_color = "#1a1a1a" if isDarkTheme() else "#f0f0f0"
             self.setStyleSheet(f"ManualSelectDialog {{ background: {bg_color}; border: none; }}")
-            
+
         self._zoomed = False
         self._paths = all_paths or [image_path]
         self._path_idx = self._paths.index(image_path) if image_path in self._paths else 0
         self._cur_path = image_path
-        self._result = None; self._sx = self._sy = self._ex = self._ey = -1
-        self._ox = self._oy = 0; self._scale = 1.0
+        self._result = None
+        self._sx = self._sy = self._ex = self._ey = -1
+        self._ox = self._oy = 0
+        self._scale = 1.0
+
         rgb = self._load_img(image_path)
-        self._img_data = rgb; self._h, self._w, _ = rgb.shape
+        self._img_data = rgb
+        self._h, self._w, _ = rgb.shape
         qimg = QImage(rgb.data, self._w, self._h, self._w * 3, QImage.Format_RGB888).copy()
         self._pix = QPixmap.fromImage(qimg)
-        self.setWindowTitle(f"框选比对区域 - {os.path.basename(image_path)}")
-        # self.setWindowFlags removed to fix FramelessDialog
-        self.resize(1000, 700)
 
-        layout = QVBoxLayout(self); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(0)
-        self.view = QGraphicsView(); self.view.setStyleSheet("border: none; background: transparent;")
+        screen = QApplication.primaryScreen()
+        if screen:
+            self.resize(screen.availableGeometry().size())
+        else:
+            self.resize(1000, 700)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 35, 0, 0)
+        layout.setSpacing(0)
+        self.view = QGraphicsView()
+        self.view.setStyleSheet("border: none; background: transparent;")
         self.view.setDragMode(QGraphicsView.NoDrag)
-        self.view.setTransformationAnchor(QGraphicsView.AnchorUnderMouse); self.view.setMouseTracking(True)
-        self._scene = QGraphicsScene(self); self.view.setScene(self._scene)
-        self._scene.addPixmap(self._pix); self._scene.setSceneRect(0, 0, self._w, self._h)
+        self.view.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.view.setMouseTracking(True)
+        self._scene = QGraphicsScene(self)
+        self.view.setScene(self._scene)
+        self._scene.addPixmap(self._pix)
+        self._scene.setSceneRect(0, 0, self._w, self._h)
         layout.addWidget(self.view)
         QTimer.singleShot(0, lambda: self.view.fitInView(self._scene.sceneRect(), Qt.KeepAspectRatio))
-        bar = QHBoxLayout(); bar.setContentsMargins(12, 6, 12, 6); bar.setSpacing(8)
+        bar = QHBoxLayout()
+        bar.setContentsMargins(8, 4, 8, 4)
+        bar.setSpacing(8)
+        bar.addStretch()
         self._info = CaptionLabel("按住鼠标左键拖拽画出正方形框选区域")
-        bar.addWidget(self._info); bar.addStretch()
+        bar.addWidget(self._info)
         if len(self._paths) > 1:
-            next_btn = PushButton("使用下一张"); next_btn.clicked.connect(self._next_image); bar.addWidget(next_btn)
-        confirm = PrimaryPushButton("确认"); confirm.clicked.connect(self._on_confirm); bar.addWidget(confirm)
-        cancel_btn = PushButton("取消"); cancel_btn.clicked.connect(self.reject); bar.addWidget(cancel_btn)
+            next_btn = PushButton("使用下一张")
+            next_btn.clicked.connect(self._next_image)
+            bar.addWidget(next_btn)
+        confirm = PrimaryPushButton("确认")
+        confirm.clicked.connect(self._on_confirm)
+        bar.addWidget(confirm)
+        cancel_btn = PushButton("取消")
+        cancel_btn.clicked.connect(self.reject)
+        bar.addWidget(cancel_btn)
+        bar.addStretch()
         layout.addLayout(bar)
+        title_bar.raise_()
         self.view.mousePressEvent = self._press
         self.view.mouseMoveEvent = self._move
         self.view.mouseReleaseEvent = self._release
         self.view.wheelEvent = self._zoom
-        screen = QApplication.primaryScreen()
-        if screen:
-            self.resize(screen.availableGeometry().size())
+
+
 
     def _load_img(self, path):
         ext = Path(path).suffix.lower()
