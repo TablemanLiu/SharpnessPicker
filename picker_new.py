@@ -20,10 +20,11 @@ from qfluentwidgets import (
     PushButton, PrimaryPushButton, CardWidget, Slider, ProgressBar, ScrollArea,
     InfoBar, InfoBarPosition, setTheme, Theme, FluentIcon as FI,
     TitleLabel, BodyLabel, CaptionLabel, StrongBodyLabel, SubtitleLabel,
-    SwitchButton, setThemeColor, MSFluentWindow, NavigationItemPosition,
+    SwitchButton, setThemeColor, MSFluentWindow, NavigationItemPosition, MSFluentTitleBar,
     SettingCardGroup, SwitchSettingCard, ComboBoxSettingCard, RangeSettingCard,
     HyperlinkCard, RoundMenu, Action, isDarkTheme
 )
+from qframelesswindow import FramelessDialog
 from qfluentwidgets.common.config import OptionsConfigItem, RangeConfigItem, ConfigItem, OptionsValidator, RangeValidator
 
 try:
@@ -455,17 +456,31 @@ class BatchManager:
 # 全尺寸预览
 # ═══════════════════════════════════════════════════════════════════════
 
-class FullPreviewDialog(QDialog):
+class FullPreviewDialog(FramelessDialog):
     def __init__(self, image_path, focus_point=(0, 0), crop_size=600, parent=None):
         super().__init__(parent)
+        title_bar = MSFluentTitleBar(self)
+        title_bar.setFixedHeight(35)
+        self.setTitleBar(title_bar)
         self._fp = focus_point; self._cs = crop_size
         self.setWindowTitle(f"预览 - {os.path.basename(image_path)}")
-        self.resize(1200, 800)
-        
-        self.setWindowFlags(Qt.Window | Qt.WindowCloseButtonHint | Qt.WindowMaximizeButtonHint)
-        # 统一背景色：深色模式用深灰，浅色模式用白色
-        bg_color = "#1a1a1a" if isDarkTheme() else "#ffffff"
-        self.setStyleSheet(f"FullPreviewDialog {{ background: {bg_color}; }}")
+
+        is_mica = True
+        if parent and hasattr(parent.window(), "is_mica_enabled"):
+            is_mica = parent.window().is_mica_enabled
+        if is_mica:
+            self.windowEffect.setMicaEffect(self.winId(), isDarkMode=isDarkTheme())
+            self.setStyleSheet("FullPreviewDialog { background: transparent; border: none; }")
+        else:
+            self.setAttribute(Qt.WA_TranslucentBackground, False)
+            self.setStyleSheet(f"FullPreviewDialog {{ background: {'#1a1a1a' if isDarkTheme() else '#f0f0f0'}; border: none; }}")
+
+        screen = QApplication.primaryScreen()
+        if screen:
+            self.resize(screen.availableGeometry().size())
+        else:
+            self.resize(1200, 800)
+
         layout = QVBoxLayout(self); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(0)
         self.view = QGraphicsView()
         self.view.setStyleSheet("border: none; background: transparent;")
@@ -495,7 +510,6 @@ class FullPreviewDialog(QDialog):
         self._update_zoom_btns()
         bar.addWidget(CaptionLabel("滚轮缩放 · 拖拽平移 · ESC 关闭"))
         bar.addStretch(); layout.addLayout(bar)
-        self.setWindowState(Qt.WindowMaximized)
         self._fitted = False
         self.view.wheelEvent = self._wheel_zoom
 
@@ -1654,9 +1668,25 @@ class ProcessWorker(QThread):
 # 手动框选对话框
 # ═══════════════════════════════════════════════════════════════════════
 
-class ManualSelectDialog(QDialog):
+class ManualSelectDialog(FramelessDialog):
     def __init__(self, image_path, all_paths=None, rgb=None, parent=None):
         super().__init__(parent)
+        title_bar = MSFluentTitleBar(self)
+        title_bar.setFixedHeight(35)
+        self.setTitleBar(title_bar)
+
+        is_mica = True
+        if parent and hasattr(parent.window(), "is_mica_enabled"):
+            is_mica = parent.window().is_mica_enabled
+
+        if is_mica:
+            self.windowEffect.setMicaEffect(self.winId(), isDarkMode=isDarkTheme())
+            self.setStyleSheet("ManualSelectDialog { background: transparent; border: none; }")
+        else:
+            self.setAttribute(Qt.WA_TranslucentBackground, False)
+            bg_color = "#1a1a1a" if isDarkTheme() else "#f0f0f0"
+            self.setStyleSheet(f"ManualSelectDialog {{ background: {bg_color}; border: none; }}")
+            
         self._zoomed = False
         self._paths = all_paths or [image_path]
         self._path_idx = self._paths.index(image_path) if image_path in self._paths else 0
@@ -1668,12 +1698,9 @@ class ManualSelectDialog(QDialog):
         qimg = QImage(rgb.data, self._w, self._h, self._w * 3, QImage.Format_RGB888).copy()
         self._pix = QPixmap.fromImage(qimg)
         self.setWindowTitle(f"框选比对区域 - {os.path.basename(image_path)}")
-        self.setWindowFlags(Qt.Window | Qt.WindowCloseButtonHint | Qt.WindowMaximizeButtonHint)
-        
-        # 强制设置 Dialog 背景色
-        bg_color = "#202020" if isDarkTheme() else "#f3f3f3"
-        self.setStyleSheet(f"ManualSelectDialog {{ background: {bg_color}; }}")
-        
+        # self.setWindowFlags removed to fix FramelessDialog
+        self.resize(1000, 700)
+
         layout = QVBoxLayout(self); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(0)
         self.view = QGraphicsView(); self.view.setStyleSheet("border: none; background: transparent;")
         self.view.setDragMode(QGraphicsView.NoDrag)
@@ -1694,7 +1721,9 @@ class ManualSelectDialog(QDialog):
         self.view.mouseMoveEvent = self._move
         self.view.mouseReleaseEvent = self._release
         self.view.wheelEvent = self._zoom
-        self.setWindowState(Qt.WindowMaximized)
+        screen = QApplication.primaryScreen()
+        if screen:
+            self.resize(screen.availableGeometry().size())
 
     def _load_img(self, path):
         ext = Path(path).suffix.lower()

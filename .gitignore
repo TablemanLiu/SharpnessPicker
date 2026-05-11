@@ -10,3 +10,4 @@ __pycache__/
 
 batches.json
 *.json
+/.claude
