@@ -22,7 +22,7 @@ from qfluentwidgets import (
     TitleLabel, BodyLabel, CaptionLabel, StrongBodyLabel, SubtitleLabel,
     SwitchButton, setThemeColor, MSFluentWindow, NavigationItemPosition, MSFluentTitleBar,
     SettingCardGroup, SwitchSettingCard, ComboBoxSettingCard, RangeSettingCard,
-    HyperlinkCard, RoundMenu, Action, isDarkTheme, LineEdit
+    HyperlinkCard, RoundMenu, Action, isDarkTheme, LineEdit, ComboBox
 )
 from qframelesswindow import FramelessDialog
 from qfluentwidgets.common.config import OptionsConfigItem, RangeConfigItem, ConfigItem, OptionsValidator, RangeValidator
@@ -1009,9 +1009,11 @@ class DashboardPage(QFrame):
         cl.addLayout(cr)
         mr = QHBoxLayout(); mr.setSpacing(12)
         mr.addWidget(BodyLabel("对焦点检测"))
-        self.manual_switch = SwitchButton(); self.manual_switch.setOnText("手动"); self.manual_switch.setOffText("自动")
-        self.manual_switch.checkedChanged.connect(lambda v: setattr(self, '_manual', v))
-        mr.addWidget(self.manual_switch); mr.addStretch(); cl.addLayout(mr)
+        self.focus_combo = ComboBox()
+        self.focus_combo.addItems(["自动检测（推荐）", "手动框选"])
+        self.focus_combo.setMinimumWidth(180)
+        self.focus_combo.currentIndexChanged.connect(lambda i: setattr(self, '_manual', i == 1))
+        mr.addWidget(self.focus_combo); mr.addStretch(); cl.addLayout(mr)
 
         # 按钮
         br = QHBoxLayout(); br.setAlignment(Qt.AlignCenter); br.setSpacing(16)
@@ -1207,7 +1209,7 @@ class MainWindow(MSFluentWindow):
         self.setMicaEffectEnabled(True)
         # 移除强制样式，依靠 MSFluentWindow 的原生主题支持
         self.stackedWidget.setStyleSheet("background: transparent;")
-        icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")
+        icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon", "SharpnessPicker.ico")
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
 
@@ -1305,20 +1307,21 @@ class MainWindow(MSFluentWindow):
             "图片处理完成后自动跳转到排名界面（关闭则停留在当前页面）",
             ConfigItem("Processing", "JumpToRanking", True), settings_inner)
         processing_group.addSettingCard(self._jump_card)
-        self._manual_cfg = ConfigItem("Processing", "ManualFocus", False)
-        self._manual_focus_card = SwitchSettingCard(
-            FI.VIEW, "手动对焦", "开启后处理前弹窗手动框选对焦区域",
-            self._manual_cfg, settings_inner)
-        self._manual_focus_card.switchButton.checkedChanged.connect(
-            lambda v: (setattr(self._dash, '_manual', v),
-                       self._dash.manual_switch.setChecked(v)))
-        self._dash.manual_switch.checkedChanged.connect(
-            lambda v: self._manual_focus_card.switchButton.setChecked(v))
-        processing_group.addSettingCard(self._manual_focus_card)
+        focus_opts = ["自动检测（推荐）", "手动框选"]
+        self._focus_card = ComboBoxSettingCard(
+            OptionsConfigItem("Processing", "FocusMode", "自动检测（推荐）", OptionsValidator(focus_opts)),
+            FI.VIEW, "对焦点检测", "自动检测失败时回退到网格搜索；或选择手动框选定位",
+            focus_opts, settings_inner)
+        self._focus_card.comboBox.currentIndexChanged.connect(
+            lambda i: (setattr(self._dash, '_manual', i == 1),
+                       self._dash.focus_combo.setCurrentIndex(i)))
+        self._dash.focus_combo.currentIndexChanged.connect(
+            lambda i: self._focus_card.comboBox.setCurrentIndex(i))
+        processing_group.addSettingCard(self._focus_card)
         processing_group.addSettingCard(self._crop_card)
-        workers = ["1", "2", "3", "4"]
+        workers = [str(i) for i in range(1, 9)]
         self._workers_card = ComboBoxSettingCard(
-            OptionsConfigItem("Processing", "Workers", "4", OptionsValidator(workers)),
+            OptionsConfigItem("Processing", "Workers", "8", OptionsValidator(workers)),
             FI.SPEED_HIGH, "并发任务数", "同时处理的照片数量（越高越快但占内存）",
             workers, settings_inner)
         processing_group.addSettingCard(self._workers_card)
@@ -1440,7 +1443,6 @@ class MainWindow(MSFluentWindow):
             ("裁切区域", [
                 "默认裁切尺寸 600×600 像素，可在首页滑块或设置中调整。",
                 "裁切区域越大处理时间越长（Laplacian 方差在更大区域上计算）。",
-                "建议 200~800 像素；过大可能引入背景噪声，影响评分准确性。",
             ]),
             ("其他提示", [
                 "多个批次可同时处理，通过左侧导航栏切换查看。",
@@ -1486,7 +1488,7 @@ class MainWindow(MSFluentWindow):
             if dlg.exec_() == QDialog.Accepted and dlg.result():
                 cx, cy, side = dlg.result(); manual_center = (cx, cy)
                 if side >= 20: crop = side
-            else: InfoBar.info("提示", "已取消手动框选", duration=2000, parent=self); self._dash.manual_switch.setChecked(False); return
+            else: InfoBar.info("提示", "已取消手动框选", duration=2000, parent=self); self._dash.focus_combo.setCurrentIndex(0); return
 
         bid = self._bm.create(name, supported, crop)
         batch = self._bm.get(bid); batch.manual_center = manual_center
@@ -2007,7 +2009,7 @@ def main():
         QScrollBar::sub-line:horizontal, QScrollBar::add-line:horizontal { width: 0px; border: none; }
         QScrollBar::sub-page:horizontal, QScrollBar::add-page:horizontal { background: transparent; }
     """)
-    icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")
+    icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon", "SharpnessPicker.ico")
     if os.path.exists(icon_path): app.setWindowIcon(QIcon(icon_path))
     setTheme(start_theme); setThemeColor("#00ed64")
 
@@ -2063,10 +2065,10 @@ def main():
     window._dash._crop_size = crop_saved
     window._dash.crop_lbl.setText(f"{crop_saved}×{crop_saved}")
 
-    manual_saved = settings.get('manual_focus', False)
-    window._manual_focus_card.switchButton.setChecked(manual_saved)
-    window._dash.manual_switch.setChecked(manual_saved)
-    window._dash._manual = manual_saved
+    focus_idx = 1 if settings.get('manual_focus', False) else 0
+    window._focus_card.comboBox.setCurrentIndex(focus_idx)
+    window._dash.focus_combo.setCurrentIndex(focus_idx)
+    window._dash._manual = (focus_idx == 1)
 
     jump_saved = settings.get('jump', True)
     window._jump_card.switchButton.setChecked(jump_saved)
@@ -2124,7 +2126,7 @@ def main():
                 window._theme_card.comboBox.currentIndex(), 'auto'),
             'mica': window._mica_card.switchButton.isChecked(),
             'crop_size': window._crop_card.slider.value(),
-            'manual_focus': window._manual_focus_card.switchButton.isChecked(),
+            'manual_focus': window._focus_card.comboBox.currentIndex() == 1,
             'jump': window._jump_card.switchButton.isChecked(),
             'workers': window._workers_card.comboBox.currentText(),
             'output_mode': window._output_card.comboBox.currentIndex(),

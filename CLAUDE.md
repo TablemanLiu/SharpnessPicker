@@ -24,9 +24,9 @@ pyinstaller --onefile --windowed --name SharpnessPicker ^
   --exclude-module cv2 ^
   --exclude-module PIL.ImageFilter ^
   --strip ^
-  --add-data "icon.png;." ^
+  --add-data "icon;icon" ^
   --add-data "audio;audio" ^
-  --icon icon.ico ^
+  --icon icon\SharpnessPicker.ico ^
   picker_new.py
 ```
 
