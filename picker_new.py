@@ -146,7 +146,8 @@ class RawSharpnessPicker:
             exif = self._find_exiftool()
             if not exif: return None
             r = subprocess.run([exif, '-json', image_path], capture_output=True, text=True,
-                               timeout=30, stdin=subprocess.DEVNULL)
+                               timeout=30, stdin=subprocess.DEVNULL,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
             return json.loads(r.stdout)[0]
         except Exception: return None
 
@@ -1904,8 +1905,14 @@ class ManualSelectDialog(FramelessDialog):
 
 # ═══════════════════════════════════════════════════════════════════════
 
-SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
-BATCHES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "batches.json")
+def _app_dir():
+    """打包后 JSON 文件写入 EXE 同目录，开发时写入脚本同目录"""
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+SETTINGS_FILE = os.path.join(_app_dir(), "settings.json")
+BATCHES_FILE = os.path.join(_app_dir(), "batches.json")
 
 def load_settings():
     try:

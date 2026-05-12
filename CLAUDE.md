@@ -19,21 +19,43 @@ pip install pyinstaller
 pyinstaller --onefile --windowed --name SharpnessPicker ^
   --collect-all qfluentwidgets ^
   --collect-all rawpy ^
+  --exclude-module scipy ^
+  --exclude-module matplotlib ^
+  --exclude-module cv2 ^
+  --exclude-module PIL.ImageFilter ^
+  --strip ^
   --add-data "icon.png;." ^
   --add-data "audio;audio" ^
   --icon icon.ico ^
   picker_new.py
 ```
 
-打包后的 EXE 在 `dist/SharpnessPicker.exe`。EXE 体积约 **80-120 MB**（PySide6 占主要体积）。
+打包后的 EXE 在 `dist\SharpnessPicker.exe`，体积约 **68 MB**。
+
+### EXE 内含文件清单
+
+打包进 `SharpnessPicker.exe` 内部（自解压）：
+| 类别           | 内容                                                                   |
+| -------------- | ---------------------------------------------------------------------- |
+| Python 运行时  | python313.dll, 标准库 (base_library.zip)                               |
+| PyQt5          | Qt5Core, Qt5Gui, Qt5Widgets, Qt5Multimedia, Qt5Network, Qt5Svg, Qt5Xml |
+| qfluentwidgets | Fluent 主题资源、图标、组件                                            |
+| 图像处理       | numpy, pillow, rawpy (`_rawpy.pyd`, 各相机模板)                        |
+| 资源文件       | `icon.png`, `audio/` 目录下的通知音效                                  |
+
+**打包时被排除的大型无关库**：scipy（15MB）、matplotlib（15MB）、opencv（20MB）— 本项目不需要它们。
+
+### ExifTool 处理方式
+
+整个文件夹打包进 EXE
 
 ### 打包注意事项
 - `--onefile` 生成单个 EXE，首次启动稍慢（自解压）
-- `--windowed` 禁止控制台窗口（纯 GUI 模式）
-- `--icon=icon.ico` 设置 EXE 图标（需先从 icon.png 转换）
+- `--windowed` 禁止控制台窗口（纯 GUI 模式），子进程（exiftool）加 `CREATE_NO_WINDOW` 也不闪现黑框
 - `--collect-all qfluentwidgets` 确保 Fluent 主题资源打包完整
 - `--add-data "audio;audio"` 打包自定义通知音效目录
-- **ExifTool**：不是 Python 包，需单独下载 `exiftool.exe` 放到 EXE 同目录，或在系统 PATH 中。程序会自动搜索 PATH → 常见安装路径。找不到则回退到网格采样
+- `--strip` 去除调试符号可缩小体积 ~5%
+- `--exclude-module scipy matplotlib cv2` 排除无关大型库可减体积 ~50%
 
 ## 项目概述
 
@@ -41,7 +63,7 @@ Windows 桌面工具，从同一场景拍摄的多张照片中自动挑选最清
 
 ## 代码架构
 
-主文件 `picker_new.py`（~1800 行），基于 PySide6 + qfluentwidgets（Windows 11 Fluent Design）。
+主文件 `picker_new.py`（~2100 行），基于 PyQt5 + PyQt-Fluent-Widgets（Windows 11 Fluent Design）。
 
 ### RawSharpnessPicker（核心算法层）
 - `_exiftool_focus()` — 通过 ExifTool 读取索尼 MakerNote 对焦点坐标
@@ -64,22 +86,22 @@ Windows 桌面工具，从同一场景拍摄的多张照片中自动挑选最清
 
 ## 关键依赖
 
-| 库 | 用途 |
-|---|---|
-| PySide6 | Qt6 Python 绑定 |
-| qfluentwidgets | Fluent Design 组件库 |
-| numpy | Laplacian 清晰度计算（手写 3×3 核） |
-| pillow | 图片加载/缩放/缩略图 |
-| rawpy | RAW 文件解码（ARW/CR2/NEF/RAF/DNG），可选 |
+| 库                    | 用途                                                      |
+| --------------------- | --------------------------------------------------------- |
+| PyQt5                 | Qt5 Python 绑定（PyQt-Fluent-Widgets）                    |
+| qfluentwidgets        | Fluent Design 组件库                                      |
+| numpy                 | Laplacian 清晰度计算（手写 3×3 核）                       |
+| pillow                | 图片加载/缩放/缩略图                                      |
+| rawpy                 | RAW 文件解码（ARW/CR2/NEF/RAF/DNG），可选                 |
 | ExifTool（外部 .exe） | 索尼 MakerNote 对焦点解析（可选，找不到则用网格采样兜底） |
-| pyinstaller | 打包 EXE（开发依赖） |
+| pyinstaller           | 打包 EXE（开发依赖）                                      |
 
 ## 持久化文件
 
-| 文件 | 内容 |
-|---|---|
+| 文件            | 内容                                                             |
+| --------------- | ---------------------------------------------------------------- |
 | `settings.json` | 主题、裁切尺寸、手动对焦、跳转、并发数、输出模式、通知、清理策略 |
-| `batches.json` | 批次元数据 + base64 缩略图（最多保留 30 个批次） |
+| `batches.json`  | 批次元数据 + base64 缩略图（最多保留 30 个批次）                 |
 
 ## 完成前必做
 
