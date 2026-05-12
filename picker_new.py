@@ -7,7 +7,7 @@ from PIL import Image as PILImage
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QStackedWidget, QFrame, QLabel, QFileDialog, QPushButton,
-    QGraphicsView, QGraphicsScene, QDialog, QScrollArea, QComboBox
+    QGraphicsView, QGraphicsScene, QDialog, QScrollArea, QComboBox, QCheckBox
 )
 from PyQt5.QtCore import (
     Qt, pyqtSignal, QThread, QTimer, QMimeData, QPoint, QSize, QRect, QRectF, QEvent
@@ -98,6 +98,81 @@ def move_to_recycle_bin(file_path):
         return ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) == 0
     except Exception:
         return False
+
+def _build_dct_matrix(n):
+    """DCT-II 变换矩阵, 缓存复用"""
+    r = np.zeros((n, n), dtype=np.float64)
+    for k in range(n):
+        for i in range(n):
+            r[k, i] = np.cos(np.pi * k * (2 * i + 1) / (2 * n))
+    r[0, :] *= np.sqrt(1.0 / n)
+    r[1:, :] *= np.sqrt(2.0 / n)
+    return r
+
+_DCT_32 = None
+
+def _load_phash_pixels(image_path):
+    """加载 32×32 灰度像素用于 pHash (RAW 用 rawpy 缩略图, 常规用 PIL)"""
+    ext = Path(image_path).suffix.lower()
+    if ext in ('.arw', '.raf', '.cr2', '.cr3', '.nef', '.dng') and RAWPY_AVAILABLE:
+        try:
+            with rawpy.imread(image_path) as raw:
+                # 用 rawpy 嵌入式 JPEG 缩略图, 比完整解码快 10 倍
+                try:
+                    thumb = raw.extract_thumb()
+                    pil = PILImage.open(io.BytesIO(thumb.data)).convert('L')
+                except Exception:
+                    rgb = raw.postprocess(use_camera_wb=True, half_size=True, output_bps=8)
+                    pil = PILImage.fromarray(rgb).convert('L')
+        except Exception:
+            return None
+    else:
+        try:
+            pil = PILImage.open(image_path).convert('L')
+        except Exception:
+            return None
+    try:
+        return np.array(pil.resize((32, 32), PILImage.Resampling.LANCZOS), dtype=np.float64)
+    except Exception:
+        return None
+
+def phash(image_path, hash_size=8):
+    """DCT 感知哈希, 返回 64bit hash, 失败返回 None"""
+    global _DCT_32
+    pixels = _load_phash_pixels(image_path)
+    if pixels is None:
+        return None
+    if _DCT_32 is None:
+        _DCT_32 = _build_dct_matrix(32)
+    dct = _DCT_32 @ pixels @ _DCT_32.T
+    low = dct[:hash_size, :hash_size]
+    med = np.median(low)
+    bits = (low > med).flatten()
+    return sum(bits[i] << i for i in range(len(bits)))
+
+def hamming_distance(h1, h2):
+    return (h1 ^ h2).bit_count()
+
+def group_photos_by_phash(files, batch_size=30, threshold=10):
+    """按链式 pHash 相似度分组, 每组不超过 batch_size 张"""
+    if not files:
+        return []
+    hashes = []
+    for f in files:
+        h = phash(f)
+        if h is None:
+            h = 0
+        hashes.append(h)
+    groups = [[files[0]]]
+    for i in range(1, len(files)):
+        dist = hamming_distance(hashes[i], hashes[i - 1])
+        if dist >= threshold or len(groups[-1]) >= batch_size:
+            if len(groups[-1]) >= 1:
+                groups.append([])
+            else:
+                groups[-1] = []
+        groups[-1].append(files[i])
+    return groups
 
 # ═══════════════════════════════════════════════════════════════════════
 # 算法层
@@ -700,18 +775,25 @@ class RankingCard(CardWidget):
         menu = RoundMenu(parent=self)
         path = self.result.get('path', '')
         if path:
-            menu.addAction(Action(FI.FOLDER, "在资源管理器中定位"))
+            a1 = Action(FI.FOLDER, "在资源管理器中定位")
+            a1.triggered.connect(lambda: self._open_in_explorer(path))
+            menu.addAction(a1)
+            a2 = Action(FI.REMOVE, "移出此组")
+            a2.triggered.connect(self._remove_from_group)
+            menu.addAction(a2)
             menu.addSeparator()
-            menu.addAction(Action(FI.DELETE, "删除此照片"))
-            menu.triggered.connect(lambda a: self._on_menu_action(a, path))
+            a3 = Action(FI.DELETE, "删除此照片")
+            a3.triggered.connect(lambda: self._delete_this(path))
+            menu.addAction(a3)
         menu.exec_(self.mapToGlobal(pos))
 
-    def _on_menu_action(self, action, path):
-        if "定位" in action.text():
-            import subprocess
-            subprocess.Popen(['explorer', '/select,', os.path.normpath(path)])
-        elif "删除" in action.text():
-            self._delete_this(path)
+    def _open_in_explorer(self, path):
+        import subprocess
+        subprocess.Popen(['explorer', '/select,', os.path.normpath(path)])
+
+    def _remove_from_group(self):
+        self.results_ref.remove(self.result)
+        QTimer.singleShot(0, self.orderChanged.emit)
 
     def _delete_this(self, path):
         if not os.path.exists(path):
@@ -830,6 +912,7 @@ class RankingPage(QFrame):
     keepRequested = pyqtSignal()
     reprocessRequested = pyqtSignal()
     clearRequested = pyqtSignal()
+    addPhotosRequested = pyqtSignal()
     _user_cols = 0  # 0=auto, >0=用户手动设置的全局列数
     _wheel_accum = 0  # 滚轮累积量，用于平滑步进
 
@@ -847,6 +930,10 @@ class RankingPage(QFrame):
         bar = QHBoxLayout(); bar.setSpacing(8)
         self.top_lbl = TitleLabel("排名")
         bar.addWidget(self.top_lbl); bar.addStretch()
+
+        self.add_photos_btn = PushButton("追加照片");self.add_photos_btn.setIcon(FI.ADD.icon())
+        self.add_photos_btn.clicked.connect(self.addPhotosRequested.emit)
+        bar.addWidget(self.add_photos_btn)
         self.reprocess_btn = PushButton("重新框选"); self.reprocess_btn.setIcon(FI.ROTATE.icon())
         self.reprocess_btn.clicked.connect(self.reprocessRequested.emit)
         bar.addWidget(self.reprocess_btn)
@@ -857,6 +944,7 @@ class RankingPage(QFrame):
         self.keep_btn.setFixedHeight(36)
         self.keep_btn.clicked.connect(self.keepRequested.emit)
         bar.addWidget(self.keep_btn)
+
         layout.addLayout(bar)
         hint = CaptionLabel("拖拽卡片排序 · 点击图片预览 · Ctrl+滚轮切列数"); layout.addWidget(hint)
         self.scroll = ScrollArea(); self.scroll.setWidgetResizable(True)
@@ -965,6 +1053,7 @@ class RankingPage(QFrame):
 
 class DashboardPage(QFrame):
     processRequested = pyqtSignal(list)
+    folderSelected = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1017,8 +1106,10 @@ class DashboardPage(QFrame):
 
         # 按钮
         br = QHBoxLayout(); br.setAlignment(Qt.AlignCenter); br.setSpacing(16)
-        self.select_btn = PrimaryPushButton("📁 选择照片文件"); self.select_btn.setMinimumWidth(240)
+        self.select_btn = PrimaryPushButton("📁 选择照片文件"); self.select_btn.setMinimumWidth(200)
         self.select_btn.clicked.connect(self._select); br.addWidget(self.select_btn)
+        self.folder_btn = PushButton("📂 自动扫描相似照片")
+        self.folder_btn.clicked.connect(self._select_folder); br.addWidget(self.folder_btn)
         self.cancel_btn = PushButton("取消处理"); self.cancel_btn.setIcon(FI.CANCEL.icon()); self.cancel_btn.setVisible(False); self.cancel_btn.setMinimumWidth(140)
         br.addWidget(self.cancel_btn); cl.addLayout(br)
 
@@ -1065,8 +1156,14 @@ class DashboardPage(QFrame):
             "所有支持格式 (*.jpg *.jpeg *.png *.arw *.cr2 *.nef *.raf *.dng);;JPEG (*.jpg *.jpeg);;PNG (*.png);;RAW (*.arw *.cr2 *.nef *.raf *.dng);;所有文件 (*.*)")
         if files: self.processRequested.emit(files)
 
+    def _select_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "选择包含照片的文件夹")
+        if folder:
+            self.folderSelected.emit(folder)
+
     def set_processing(self, active):
         self.select_btn.setVisible(not active); self.cancel_btn.setVisible(active)
+        self.folder_btn.setVisible(not active)
         self.progress.setVisible(active); self.progress_lbl.setVisible(active)
         if active:
             self.cancel_btn.setEnabled(True); self.cancel_btn.setText("取消处理")
@@ -1091,6 +1188,7 @@ class AllBatchesPage(QFrame):
     batchSelected = pyqtSignal(str)
     keepAllRequested = pyqtSignal()
     clearAllRequested = pyqtSignal()
+    mergeRequested = pyqtSignal()
 
     def __init__(self, batch_manager, parent=None):
         super().__init__(parent)
@@ -1105,12 +1203,17 @@ class AllBatchesPage(QFrame):
         _tl = TitleLabel("全部历史")
         bar.addWidget(_tl)
         bar.addStretch()
+
+        self._merge_btn = PushButton("合并组"); self._merge_btn.setIcon(FI.ADD.icon())
+        self._merge_btn.clicked.connect(self.mergeRequested.emit)
+        bar.addWidget(self._merge_btn)
         self._clear_btn = PushButton("清除所有历史"); self._clear_btn.setIcon(FI.DELETE.icon())
         self._clear_btn.clicked.connect(self.clearAllRequested.emit)
         bar.addWidget(self._clear_btn)
         self._keep_all_btn = PrimaryPushButton("全部仅保留最清晰")
         self._keep_all_btn.clicked.connect(self.keepAllRequested.emit)
         bar.addWidget(self._keep_all_btn)
+
         layout.addLayout(bar)
 
         self.scroll = ScrollArea(); self.scroll.setWidgetResizable(True)
@@ -1234,6 +1337,7 @@ class MainWindow(MSFluentWindow):
         self.all_batches_page.batchSelected.connect(self._on_batch_selected)
         self.all_batches_page.keepAllRequested.connect(self._on_keep_all_batches)
         self.all_batches_page.clearAllRequested.connect(self._on_clear_all_batches)
+        self.all_batches_page.mergeRequested.connect(self._on_merge_batches)
 
         # BOTTOM: Settings, About, Help
         self.settings_page = QFrame(); self.settings_page.setObjectName("settings")
@@ -1249,6 +1353,7 @@ class MainWindow(MSFluentWindow):
         # Dashboard
         dash = DashboardPage()
         dash.processRequested.connect(self._on_new_batch)
+        dash.folderSelected.connect(self._on_folder_selected)
         dash.cancel_btn.clicked.connect(self._on_cancel_current)
         dash_layout = QVBoxLayout(self.dashboard_page); dash_layout.setContentsMargins(0, 0, 0, 0)
         dash_layout.addWidget(dash)
@@ -1467,6 +1572,7 @@ class MainWindow(MSFluentWindow):
         ranking.keepRequested.connect(lambda: self._on_keep_batch(batch_id))
         ranking.reprocessRequested.connect(lambda: self._on_reprocess_batch(batch_id))
         ranking.clearRequested.connect(lambda: self._on_clear_batch(batch_id))
+        ranking.addPhotosRequested.connect(lambda: self._on_add_photos(batch_id))
         ranking.batch = self._bm.get(batch_id)  # 让 RankingPage 能访问 batch 状态
         pl = QVBoxLayout(page); pl.setContentsMargins(0, 0, 0, 0); pl.addWidget(ranking)
         self.addSubInterface(page, FI.PHOTO, name, position=NavigationItemPosition.SCROLL)
@@ -1546,6 +1652,116 @@ class MainWindow(MSFluentWindow):
                     b.manual_center = (cx, cy)
                     self._on_reprocess_batch(bid)
                     break
+
+    def _on_folder_selected(self, folder_path):
+        """扫描文件夹, 按 pHash 分组后批量创建批次"""
+        exts = ('.jpg', '.jpeg', '.png', '.arw', '.cr2', '.nef', '.raf', '.dng')
+        all_files = []
+        for root, _, files in os.walk(folder_path):
+            for f in files:
+                if f.lower().endswith(exts):
+                    all_files.append(os.path.join(root, f))
+        if not all_files:
+            InfoBar.error("错误", "文件夹中未找到支持的图片格式", duration=3000, parent=self)
+            return
+        total = len(all_files)
+        self._dash.folder_btn.setEnabled(False)
+        if total > 200:
+            InfoBar.warning("提示", f"共 {total} 张, pHash 分组可能需要一段时间", duration=4000, parent=self)
+            QApplication.processEvents()
+
+        # 读取 DateTimeOriginal 并按时间排序
+        exif = self._bm.get(list(self._bm.batches.keys())[0] if self._bm.batches else None)
+        picker = RawSharpnessPicker()
+        et_path = picker._find_exiftool()
+        time_map = {}
+        batch_size_limit = 50
+        try:
+            import subprocess, json
+            if et_path:
+                # 分批调用 ExifTool, 避免命令行过长
+                for i in range(0, len(all_files), 200):
+                    chunk = all_files[i:i+200]
+                    r = subprocess.run([et_path, '-json', '-DateTimeOriginal'] + chunk,
+                                       capture_output=True, text=True, timeout=120,
+                                       stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+                    for entry in json.loads(r.stdout):
+                        ts = entry.get('DateTimeOriginal', '')
+                        time_map[entry.get('SourceFile', '')] = ts
+                QApplication.processEvents()
+        except Exception:
+            pass
+
+        # 按时间排序, 无时间戳的放最后按文件名排序
+        def sort_key(fp):
+            ts = time_map.get(fp, '')
+            if ts:
+                try:
+                    import datetime
+                    return datetime.datetime.strptime(ts, '%Y:%m:%d %H:%M:%S').timestamp()
+                except Exception:
+                    pass
+            return os.path.getmtime(fp)
+        sorted_files = sorted(all_files, key=sort_key)
+
+        # pHash 链式分组
+        groups = group_photos_by_phash(sorted_files, batch_size=50, threshold=10)
+        n_groups = len(groups)
+        single = sum(1 for g in groups if len(g) < 2)
+        valid = [g for g in groups if len(g) >= 2]
+        InfoBar.info("扫描完成", f"共 {total} 张 → {len(valid)} 组比对" +
+                     (f", {single} 张无相似对象已跳过" if single else ""),
+                     duration=4000, parent=self)
+        QApplication.processEvents()
+
+        # 逐组创建批次, 全部并行处理
+        active = [0]  # 正在处理的批次数
+        for i, group in enumerate(valid):
+            name = f"场景 {i + 1} ({len(group)} 张)"
+            bid = self._bm.create(name, group, self._dash.crop_size)
+            batch = self._bm.get(bid)
+            self._add_batch_nav(bid, name)
+            active[0] += 1
+            if self._current_batch_id is None:
+                self._current_batch_id = bid
+                self._dash.set_processing(True)
+
+            def on_progress(c, t, f):
+                self._dash.set_progress(c, t, f)
+
+            def make_done(bid):
+                def on_done(bid_, results):
+                    active[0] -= 1
+                    if active[0] <= 0:
+                        self._dash.set_processing(False)
+                        self._current_batch_id = None
+                    b = self._bm.get(bid_)
+                    if b:
+                        b.status = "done"
+                        b.results = results
+                    if bid_ in self._batch_pages:
+                        _, ranking = self._batch_pages[bid_]
+                        ranking.set_results(results)
+                    self.all_batches_page.refresh()
+                    if active[0] <= 0 and self._jump_card.switchButton.isChecked():
+                        self._on_batch_selected(bid_)
+                return on_done
+
+            def on_error(bid, msg):
+                active[0] -= 1
+                if active[0] <= 0:
+                    self._dash.set_processing(False)
+                    self._current_batch_id = None
+
+            mw = int(self._workers_card.comboBox.currentText())
+            if bid in self._batch_pages:
+                _, ranking = self._batch_pages[bid]
+                ranking.show_processing()
+            batch.start(on_progress, make_done(bid), on_error, max_workers=mw)
+            QApplication.processEvents()
+
+        self._dash.folder_btn.setEnabled(True)
+        self.all_batches_page.refresh()
 
     def _on_cancel_current(self):
         self._dash.set_processing(False)
@@ -1654,6 +1870,42 @@ class MainWindow(MSFluentWindow):
             return 0, None
         return mode, path
 
+    def _on_add_photos(self, batch_id):
+        b = self._bm.get(batch_id)
+        if not b or b.status == 'processing':
+            InfoBar.warning("提示", "批次正在处理中", duration=2000, parent=self)
+            return
+        files, _ = QFileDialog.getOpenFileNames(self, "选择要追加的照片", "",
+            "所有支持格式 (*.jpg *.jpeg *.png *.arw *.cr2 *.nef *.raf *.dng);;JPEG (*.jpg *.jpeg);;PNG (*.png);;RAW (*.arw *.cr2 *.nef *.raf *.dng);;所有文件 (*.*)")
+        if not files:
+            return
+        supported = [f for f in files if any(f.lower().endswith(e) for e in
+            ('.jpg', '.jpeg', '.png', '.arw', '.cr2', '.nef', '.raf', '.dng'))]
+        if not supported:
+            InfoBar.warning("提示", "无支持格式", duration=2000, parent=self)
+            return
+        b.files.extend(supported)
+        b.kept = False
+        if batch_id in self._batch_pages:
+            _, ranking = self._batch_pages[batch_id]
+            ranking._update_keep_btn(); ranking.show_processing()
+        self._current_batch_id = batch_id
+        self._dash.set_processing(True)
+        def on_progress(c, t, f): self._dash.set_progress(c, t, f)
+        def on_done(bid, results):
+            self._dash.set_processing(False)
+            self._update_batch_nav_name(bid, b.name, "done")
+            if bid in self._batch_pages:
+                _, ranking = self._batch_pages[bid]; ranking.set_results(results)
+            self.all_batches_page.refresh()
+            if self._jump_card.switchButton.isChecked():
+                self._on_batch_selected(bid)
+        def on_error(bid, msg):
+            self._dash.set_processing(False)
+            InfoBar.error("错误", f"处理出错: {msg[:200]}", duration=5000, parent=self)
+        mw = int(self._workers_card.comboBox.currentText())
+        b.start(on_progress, on_done, on_error, max_workers=mw)
+
     def _on_keep_batch(self, batch_id):
         b = self._bm.get(batch_id)
         if not b: return
@@ -1681,6 +1933,76 @@ class MainWindow(MSFluentWindow):
             self.removeInterface(page)
         self.all_batches_page.refresh()
         InfoBar.success("完成", "已清除此组图", duration=2000, parent=self)
+
+    def _on_merge_batches(self):
+        batches = self._bm.all_batches()
+        if len(batches) < 2:
+            InfoBar.warning("提示", "至少需要 2 个批次才能合并", duration=2000, parent=self)
+            return
+        dlg = QDialog(self); dlg.setWindowTitle("合并批次"); dlg.resize(360, 400)
+        dl = QVBoxLayout(dlg)
+        dl.addWidget(TitleLabel("选择要合并的批次:"))
+        checks = []
+        scroll = QScrollArea(); scroll.setWidgetResizable(True)
+        cw = QWidget(); cl = QVBoxLayout(cw)
+        for b in batches:
+            cb = QCheckBox(f"{b.name} ({len(b.files)} 张)")
+            cb._bid = b.id
+            checks.append(cb)
+            cl.addWidget(cb)
+        cl.addStretch()
+        scroll.setWidget(cw); dl.addWidget(scroll)
+        bb = QHBoxLayout()
+        confirm = PrimaryPushButton("合并"); cancel = PushButton("取消")
+        bb.addStretch(); bb.addWidget(confirm); bb.addWidget(cancel); dl.addLayout(bb)
+        confirm.clicked.connect(dlg.accept)
+        cancel.clicked.connect(dlg.reject)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        selected = [cb._bid for cb in checks if cb.isChecked()]
+        if len(selected) < 2:
+            InfoBar.warning("提示", "至少选择 2 个批次", duration=2000, parent=self)
+            return
+        all_files = []
+        names = []
+        for bid in selected:
+            b = self._bm.get(bid)
+            if b:
+                all_files.extend(b.files)
+                names.append(b.name)
+        name = "+".join(names[:3])
+        if len(names) > 3:
+            name += f"...共{len(names)}组"
+        new_bid = self._bm.create(name, all_files, self._dash.crop_size)
+        self._add_batch_nav(new_bid, name)
+        for bid in selected:
+            if bid in self._batch_pages:
+                page, _ = self._batch_pages.pop(bid)
+                self.removeInterface(page)
+            self._bm.remove(bid)
+        self.all_batches_page.refresh()
+        # 自动跳转并处理
+        batch = self._bm.get(new_bid)
+        if new_bid in self._batch_pages:
+            _, ranking = self._batch_pages[new_bid]
+            ranking.show_processing()
+        self._current_batch_id = new_bid
+        self._dash.set_processing(True)
+        def on_progress(c, t, f): self._dash.set_progress(c, t, f)
+        def on_done(bid, results):
+            self._dash.set_processing(False)
+            if bid in self._batch_pages:
+                _, ranking = self._batch_pages[bid]; ranking.set_results(results)
+            self.all_batches_page.refresh()
+            if self._jump_card.switchButton.isChecked():
+                self._on_batch_selected(bid)
+        def on_error(bid, msg):
+            self._dash.set_processing(False)
+            InfoBar.error("错误", f"处理出错: {msg[:200]}", duration=5000, parent=self)
+        mw = int(self._workers_card.comboBox.currentText())
+        batch.start(on_progress, on_done, on_error, max_workers=mw)
+        self._on_batch_selected(new_bid)
+        InfoBar.success("完成", f"已合并 {len(selected)} 个批次 ({len(all_files)} 张), 正在处理...", duration=3000, parent=self)
 
     def _on_keep_all_batches(self):
         mode, path = self._output_config()
