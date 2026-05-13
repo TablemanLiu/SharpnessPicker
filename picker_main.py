@@ -1910,7 +1910,7 @@ class MainWindow(MSFluentWindow):
         # 逐组创建批次, 全部并行处理
         active = [0]  # 正在处理的批次数
         for i, group in enumerate(valid):
-            name = f"场景 {i + 1} ({len(group)} 张)"
+            name = f"{len(group)} 张"
             bid = self._bm.create(name, group, self._dash.crop_size)
             batch = self._bm.get(bid)
             self._add_batch_nav(bid, name)
