@@ -863,7 +863,15 @@ class RankingCard(CardWidget):
         subprocess.Popen(['explorer', '/select,', os.path.normpath(path)])
 
     def _remove_from_group(self):
+        path = self.result.get('path', '')
         self.results_ref.remove(self.result)
+        if path:
+            # 沿父级链找到 RankingPage，发射 fileRemoved 信号
+            p = self.parent()
+            while p and not hasattr(p, 'fileRemoved'):
+                p = p.parent()
+            if p and hasattr(p, 'fileRemoved'):
+                p.fileRemoved.emit(path)
         QTimer.singleShot(0, self.orderChanged.emit)
 
     def _delete_this(self, path):
@@ -985,6 +993,7 @@ class RankingPage(QFrame):
     clearRequested = pyqtSignal()
     addPhotosRequested = pyqtSignal()
     filesDropped = pyqtSignal(list)
+    fileRemoved = pyqtSignal(str)
     _user_cols = 0  # 0=auto, >0=用户手动设置的全局列数
     _wheel_accum = 0  # 滚轮累积量，用于平滑步进
     _use_full_thumb = False  # 排名缩略图是否显示原图而非裁切区域
@@ -1577,7 +1586,7 @@ class MainWindow(MSFluentWindow):
         self._jump_card = SwitchSettingCard(
             FI.SEND, "处理后跳转",
             "图片处理完成后自动跳转到排名界面（关闭则停留在当前页面）",
-            ConfigItem("Processing", "JumpToRanking", True), settings_inner)
+            ConfigItem("Processing", "JumpToRanking", False), settings_inner)
         processing_group.addSettingCard(self._jump_card)
         focus_opts = ["自动检测（推荐）", "手动框选"]
         self._focus_card = ComboBoxSettingCard(
@@ -1591,7 +1600,7 @@ class MainWindow(MSFluentWindow):
             lambda i: self._focus_card.comboBox.setCurrentIndex(i))
         processing_group.addSettingCard(self._focus_card)
         processing_group.addSettingCard(self._crop_card)
-        workers = [str(i) for i in range(1, 9)]
+        workers = [str(i) for i in range(1, 17)]
         self._workers_card = ComboBoxSettingCard(
             OptionsConfigItem("Processing", "Workers", "8", OptionsValidator(workers)),
             FI.SPEED_HIGH, "并发任务数", "同时处理的照片数量（越高越快但占内存）",
@@ -1620,6 +1629,11 @@ class MainWindow(MSFluentWindow):
             "裁切区域：显示对焦裁切区域；原图缩略图：显示原图居中裁切",
             thumb_opts, settings_inner)
         grouping_group.addSettingCard(self._thumb_full_card)
+        self._recursive_card = SwitchSettingCard(
+            FI.FOLDER, "扫描子文件夹",
+            "开启后自动扫描相似照片时遍历子文件夹，关闭则仅扫描顶层",
+            ConfigItem("Scanning", "Recursive", True), settings_inner)
+        grouping_group.addSettingCard(self._recursive_card)
         sl.addWidget(grouping_group)
 
         # ── 输出 ──
@@ -1758,6 +1772,7 @@ class MainWindow(MSFluentWindow):
         ranking.clearRequested.connect(lambda: self._on_clear_batch(batch_id))
         ranking.addPhotosRequested.connect(lambda: self._on_add_photos(batch_id))
         ranking.filesDropped.connect(lambda files: self._on_add_photos_files(batch_id, files))
+        ranking.fileRemoved.connect(lambda path: self._on_remove_batch_file(batch_id, path))
         ranking.batch = self._bm.get(batch_id)  # 让 RankingPage 能访问 batch 状态
         pl = QVBoxLayout(page); pl.setContentsMargins(0, 0, 0, 0); pl.addWidget(ranking)
         b = self._bm.get(batch_id)
@@ -1844,10 +1859,19 @@ class MainWindow(MSFluentWindow):
         """扫描文件夹, 按 pHash 分组后批量创建批次"""
         exts = ('.jpg', '.jpeg', '.png', '.arw', '.cr2', '.nef', '.raf', '.dng')
         all_files = []
-        for root, _, files in os.walk(folder_path):
-            for f in files:
-                if f.lower().endswith(exts):
-                    all_files.append(os.path.join(root, f))
+        recursive = self._recursive_card.switchButton.isChecked()
+        if recursive:
+            for root, _, files in os.walk(folder_path):
+                for f in files:
+                    if f.lower().endswith(exts):
+                        all_files.append(os.path.join(root, f))
+        else:
+            try:
+                for f in os.listdir(folder_path):
+                    if f.lower().endswith(exts):
+                        all_files.append(os.path.join(folder_path, f))
+            except Exception:
+                pass
         if not all_files:
             InfoBar.error("错误", "文件夹中未找到支持的图片格式", duration=3000, parent=self)
             return
@@ -1897,67 +1921,144 @@ class MainWindow(MSFluentWindow):
         # 从设置读取分组参数
         threshold = self._phash_threshold_card.slider.value()
 
-        # pHash 链式分组
-        groups = group_photos_by_phash(sorted_files, batch_size=50, threshold=threshold)
-        n_groups = len(groups)
+        # 后台线程 pHash 分组（显示取消按钮）
+        self._scanning_total = total
+        self._dash.select_btn.setVisible(False)
+        self._dash.folder_btn.setVisible(False)
+        self._dash.cancel_btn.setVisible(True)
+        self._dash.cancel_btn.setEnabled(True)
+        self._dash.cancel_btn.setText("取消扫描")
+        self._dash.scanning_lbl.setText(f"分析进度: 0/{total}")
+        self._phash_worker = PhashWorker(sorted_files, threshold, batch_size=50)
+        self._phash_worker.progress.connect(lambda c, t: self._dash.scanning_lbl.setText(
+            f"分析进度: {c}/{t}"))
+        self._phash_worker.finished.connect(self._on_phash_done)
+        self._phash_worker.error.connect(lambda msg: (
+            InfoBar.error("分析出错", msg[:200], duration=5000, parent=self),
+            self._dash.folder_btn.setVisible(True),
+            self._dash.folder_btn.setEnabled(True),
+            self._dash.cancel_btn.setVisible(False),
+            self._dash.select_btn.setVisible(True),
+            self._dash.scanning_lbl.setVisible(False)))
+        self._phash_worker.start()
+
+    def _on_phash_done(self, groups):
+        """pHash 分组完成，所有文件合并成一个 Worker 处理"""
+        total = self._scanning_total
         single = sum(1 for g in groups if len(g) < 2)
         valid = [g for g in groups if len(g) >= 2]
         InfoBar.info("扫描完成", f"共 {total} 张 → {len(valid)} 组比对" +
                      (f", {single} 张无相似对象已跳过" if single else ""),
                      duration=4000, parent=self)
         QApplication.processEvents()
+        if not valid:
+            self._dash.scanning_lbl.setVisible(False)
+            self._dash.folder_btn.setEnabled(True)
+            return
 
-        # 逐组创建批次, 全部并行处理
-        active = [0]  # 正在处理的批次数
-        for i, group in enumerate(valid):
-            name = f"{len(group)} 张"
-            bid = self._bm.create(name, group, self._dash.crop_size)
-            batch = self._bm.get(bid)
-            self._add_batch_nav(bid, name)
-            active[0] += 1
-            if self._current_batch_id is None:
-                self._current_batch_id = bid
-                self._dash.set_processing(True)
+        # 收集所有文件，记录文件→组索引映射
+        all_files = []
+        file_to_group = {}
+        for idx, group in enumerate(valid):
+            for f in group:
+                file_to_group[f] = idx
+                all_files.append(f)
 
-            def on_progress(c, t, f):
-                self._dash.set_progress(c, t, f)
+        # 单 Worker 处理全部文件
+        self._group_map = file_to_group
+        self._valid_groups = valid
+        self._dash.scanning_lbl.setText(f"处理中: 0/{len(all_files)}")
+        self._dash.set_processing(True)
+        crop = self._dash.crop_size
+        picker = RawSharpnessPicker()
+        cancel_flag = threading.Event()
+        mw = int(self._workers_card.comboBox.currentText())
+        self._scan_worker = ProcessWorker(picker, all_files, crop, cancel_flag,
+                                           max_workers=mw)
+        self._scan_worker.progress.connect(lambda c, t, f: self._dash.set_progress(c, t, f))
+        self._scan_worker.progress.connect(lambda c, t, f: self._dash.scanning_lbl.setText(
+            f"处理中: {c}/{t}"))
+        self._scan_worker.finished.connect(self._on_scan_worker_done)
+        self._scan_worker.error.connect(lambda msg: (
+            InfoBar.error("处理出错", msg[:200], duration=5000, parent=self),
+            self._dash.set_processing(False),
+            self._dash.folder_btn.setEnabled(True),
+            self._dash.scanning_lbl.setVisible(False)))
+        self._scan_worker.start()
 
-            def make_done(bid):
-                def on_done(bid_, results):
-                    active[0] -= 1
-                    if active[0] <= 0:
-                        self._dash.set_processing(False)
-                        self._current_batch_id = None
-                    b = self._bm.get(bid_)
-                    if b:
-                        b.status = "done"
-                        b.results = results
-                    if bid_ in self._batch_pages:
-                        _, ranking = self._batch_pages[bid_]
-                        ranking.set_results(results)
-                    self.all_batches_page.refresh()
-                    if active[0] <= 0 and self._jump_card.switchButton.isChecked():
-                        self._on_batch_selected(bid_)
-                return on_done
-
-            def on_error(bid, msg):
-                active[0] -= 1
-                if active[0] <= 0:
-                    self._dash.set_processing(False)
-                    self._current_batch_id = None
-
-            mw = int(self._workers_card.comboBox.currentText())
-            if bid in self._batch_pages:
-                _, ranking = self._batch_pages[bid]
-                ranking.show_processing()
-            batch.start(on_progress, make_done(bid), on_error, max_workers=mw)
-            QApplication.processEvents()
-
-        self._dash.scanning_lbl.setVisible(False)
+    def _on_scan_worker_done(self, results):
+        """单 Worker 完成，按原分组拆分并创建批次（延迟逐帧创建）"""
+        self._dash.set_processing(False)
         self._dash.folder_btn.setEnabled(True)
-        self.all_batches_page.refresh()
+
+        # 按文件→组映射拆分结果
+        grouped = {}
+        for r in results:
+            idx = self._group_map.get(r['path'])
+            if idx is not None:
+                grouped.setdefault(idx, []).append(r)
+
+        self._grouped_results = grouped
+        self._batch_queue = list(enumerate(self._valid_groups))
+        self._first_bid = None
+        self._dash.scanning_lbl.setText(f"正在创建导航: 0/{len(self._valid_groups)}")
+        self._dash.scanning_lbl.setVisible(True)
+        QTimer.singleShot(0, self._create_next_batch)
+
+    def _create_next_batch(self):
+        """逐帧创建一个批次的导航页，界面不卡顿"""
+        if not self._batch_queue:
+            self._dash.scanning_lbl.setVisible(False)
+            self.all_batches_page.refresh()
+            if self._jump_card.switchButton.isChecked() and self._first_bid:
+                self._on_batch_selected(self._first_bid)
+            return
+
+        idx, group = self._batch_queue.pop(0)
+        name = f"{len(group)} 张"
+        bid = self._bm.create(name, group, self._dash.crop_size)
+        batch = self._bm.get(bid)
+        batch.status = "done"
+        group_results = sorted(self._grouped_results.get(idx, []),
+                               key=lambda r: r.get('sharpness', 0), reverse=True)
+        batch.results = group_results
+        batch.picker.results = group_results  # 同步给 picker，keep_sharpest_only 依赖它
+        if group_results and group_results[0].get('region') is not None:
+            batch.thumbnail = region_to_pixmap(group_results[0]['region'], 100)
+        self._add_batch_nav(bid, name)
+        if bid in self._batch_pages:
+            _, ranking = self._batch_pages[bid]
+            ranking.set_results(group_results)
+        if self._first_bid is None:
+            self._first_bid = bid
+
+        done = len(self._valid_groups) - len(self._batch_queue)
+        self._dash.scanning_lbl.setText(f"正在创建导航: {done}/{len(self._valid_groups)}")
+        QTimer.singleShot(0, self._create_next_batch)
 
     def _on_cancel_current(self):
+        # 取消 pHash 扫描阶段
+        if getattr(self, '_phash_worker', None) and self._phash_worker.isRunning():
+            self._phash_worker.cancel()
+            self._phash_worker.wait(3000)
+            self._dash.scanning_lbl.setVisible(False)
+            self._dash.folder_btn.setVisible(True)
+            self._dash.folder_btn.setEnabled(True)
+            self._dash.cancel_btn.setVisible(False)
+            self._dash.select_btn.setVisible(True)
+            InfoBar.info("已取消", "已取消扫描", duration=2000, parent=self)
+            return
+        # 取消单 Worker 处理阶段（扫描后的批处理）
+        if getattr(self, '_scan_worker', None) and self._scan_worker.isRunning():
+            self._scan_worker._cancel.set()
+            self._scan_worker.wait(3000)
+            self._dash.set_processing(False)
+            self._dash.folder_btn.setVisible(True)
+            self._dash.folder_btn.setEnabled(True)
+            self._dash.scanning_lbl.setVisible(False)
+            InfoBar.info("已取消", "已取消处理", duration=2000, parent=self)
+            return
+        # 取消单批次处理阶段
         self._dash.set_processing(False)
         self._dash.cancel_btn.setVisible(False)
         self._dash.select_btn.setVisible(True)
@@ -2066,6 +2167,12 @@ class MainWindow(MSFluentWindow):
             return 0, None
         return mode, path
 
+    def _on_remove_batch_file(self, batch_id, path):
+        """移出此组时同步从 batch.files 中移除，确保后续可重新添加"""
+        b = self._bm.get(batch_id)
+        if b and path in b.files:
+            b.files.remove(path)
+
     def _on_add_photos(self, batch_id):
         b = self._bm.get(batch_id)
         if not b or b.status == 'processing':
@@ -2080,12 +2187,13 @@ class MainWindow(MSFluentWindow):
         if not supported:
             InfoBar.warning("提示", "无支持格式", duration=2000, parent=self)
             return
-        # 去重
-        existing = set(b.files)
-        new_files = [f for f in supported if f not in existing]
+        # 去重：统一路径分隔符后比较
+        existing = set(os.path.normpath(f) for f in b.files)
+        new_files = [f for f in supported if os.path.normpath(f) not in existing]
         if not new_files:
             InfoBar.info("提示", "选择的照片已在批次中", duration=2000, parent=self)
             return
+        new_files = [os.path.normpath(f) for f in new_files]
         b.files.extend(new_files)
         b.kept = False
         # 只处理新增的照片
@@ -2096,7 +2204,7 @@ class MainWindow(MSFluentWindow):
                                             max_workers=int(self._workers_card.comboBox.currentText()))
         all_results = old_results + new_results
         all_results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
-        b.results = all_results
+        b.results = all_results; b.picker.results = all_results
         b.status = "done"
         if batch_id in self._batch_pages:
             _, ranking = self._batch_pages[batch_id]
@@ -2114,12 +2222,13 @@ class MainWindow(MSFluentWindow):
         if not supported:
             InfoBar.warning("提示", "无支持格式", duration=2000, parent=self)
             return
-        # 去重
-        existing = set(b.files)
-        new_files = [f for f in supported if f not in existing]
+        # 去重：统一路径分隔符后比较
+        existing = set(os.path.normpath(f) for f in b.files)
+        new_files = [f for f in supported if os.path.normpath(f) not in existing]
         if not new_files:
             InfoBar.info("提示", "选择的照片已在批次中", duration=2000, parent=self)
             return
+        new_files = [os.path.normpath(f) for f in new_files]
         b.files.extend(new_files)
         b.kept = False
         # 只处理新增的照片
@@ -2130,7 +2239,7 @@ class MainWindow(MSFluentWindow):
                                             max_workers=int(self._workers_card.comboBox.currentText()))
         all_results = old_results + new_results
         all_results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
-        b.results = all_results
+        b.results = all_results; b.picker.results = all_results
         b.status = "done"
         if batch_id in self._batch_pages:
             _, ranking = self._batch_pages[batch_id]
@@ -2170,7 +2279,7 @@ class MainWindow(MSFluentWindow):
         if len(selected) < 2:
             return
         all_files, all_results = [], []
-        seen_files = set()
+        seen_files = set(); seen_results = set()
         for bid in selected:
             b = self._bm.get(bid)
             if not b:
@@ -2179,7 +2288,10 @@ class MainWindow(MSFluentWindow):
                 if f not in seen_files:
                     all_files.append(f)
                     seen_files.add(f)
-            all_results.extend(b.results)
+            for r in b.results:
+                if r['path'] not in seen_results:
+                    all_results.append(r)
+                    seen_results.add(r['path'])
         all_results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
         name = f"{len(all_files)} 张"
         new_bid = self._bm.create(name, all_files, self._dash.crop_size)
@@ -2272,6 +2384,44 @@ class ProcessWorker(QThread):
                 cancel_flag=self._cancel.is_set, crop_size=self._cs, manual_center=self._mc,
                 max_workers=self._mw)
             if not self._cancel.is_set(): self.finished.emit(r)
+        except Exception:
+            import traceback; self.error.emit(traceback.format_exc())
+
+
+class PhashWorker(QThread):
+    progress = pyqtSignal(int, int)   # current, total
+    finished = pyqtSignal(list)       # groups
+    error = pyqtSignal(str)
+
+    def __init__(self, files, threshold, batch_size=50, parent=None):
+        super().__init__(parent)
+        self._files = files
+        self._threshold = threshold
+        self._batch_size = batch_size
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        self._cancel.set()
+
+    def run(self):
+        try:
+            hashes = []
+            n = len(self._files)
+            for i, f in enumerate(self._files):
+                if self._cancel.is_set():
+                    return
+                h = phash(f)
+                hashes.append(0 if h is None else h)
+                self.progress.emit(i + 1, n)
+            groups = [[self._files[0]]]
+            for i in range(1, n):
+                if self._cancel.is_set():
+                    return
+                dist = hamming_distance(hashes[i], hashes[i - 1])
+                if dist >= self._threshold or len(groups[-1]) >= self._batch_size:
+                    groups.append([]) if len(groups[-1]) >= 1 else groups[-1].clear()
+                groups[-1].append(self._files[i])
+            self.finished.emit(groups)
         except Exception:
             import traceback; self.error.emit(traceback.format_exc())
 
@@ -2683,6 +2833,8 @@ def main():
     window._thumb_full_card.comboBox.setCurrentIndex(thumb_idx)
     window._thumb_full_card.comboBox.currentIndexChanged.connect(
         lambda idx: _reload_thumbs(window, idx == 1))
+    recursive_saved = settings.get('recursive', True)
+    window._recursive_card.switchButton.setChecked(recursive_saved)
 
     # ── 退出时保存 + 清理 ──
     def on_quit():
@@ -2713,6 +2865,7 @@ def main():
             'notify': window._notify_card.switchButton.isChecked(),
             'phash_threshold': window._phash_threshold_card.slider.value(),
             'thumb_full': window._thumb_full_card.comboBox.currentIndex() == 1,
+            'recursive': window._recursive_card.switchButton.isChecked(),
         }
         save_settings(s)
     app.aboutToQuit.connect(on_quit)
