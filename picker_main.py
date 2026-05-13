@@ -341,8 +341,20 @@ class RawSharpnessPicker:
         if d is None: return result
         for k in ['FocusLocation', 'FocusFrameSize', 'AFPointSelected',
                   'AFAreaXPosition', 'AFAreaYPosition', 'FocusPosition',
-                  'AFImageWidth', 'AFImageHeight', 'AFPointsInFocus']:
+                  'AFImageWidth', 'AFImageHeight', 'AFPointsInFocus',
+                  'FNumber', 'ExposureTime', 'ISO', 'FocalLength']:
             if k in d: result[k] = d[k]
+        # 格式化拍摄参数用于显示
+        parts = []
+        fn = result.get('FNumber')
+        if fn: parts.append(f"f/{fn}")
+        et = result.get('ExposureTime')
+        if et: parts.append(f"{et}s" if '/' in str(et) else f"1/{int(1/float(et))}s" if float(et) < 1 else f"{et}s")
+        iso = result.get('ISO')
+        if iso: parts.append(f"ISO{iso}")
+        fl = result.get('FocalLength')
+        if fl: parts.append(f"{fl}mm")
+        result['exif_shot'] = '  '.join(parts)
         return result
 
     def _load_rgb(self, image_path, as_bgr=False):
@@ -434,40 +446,73 @@ class RawSharpnessPicker:
         return self.results
 
     def keep_sharpest_only(self, output_mode=0, custom_path=None):
-        """output_mode: 0=待删除文件夹, 1=回收站, 2=自定义路径"""
-        if not self.results: return 0
+        """output_mode: 0=待删除文件夹, 1=回收站, 2=自定义路径。返回移动的文件数和记录列表"""
+        if not self.results: return 0, []
         best_path = self.results[0]['path']
-        count = 0
+        count = 0; records = []
         if output_mode == 2 and custom_path:
             os.makedirs(custom_path, exist_ok=True)
         for result in self.results[1:]:
-            src = result['path']
+            src = result['path']; name = result['name']
             if not os.path.exists(src):
                 continue
             try:
                 if output_mode == 1:
                     if move_to_recycle_bin(src):
-                        count += 1
+                        count += 1; records.append((src, None))
                 elif output_mode == 2 and custom_path:
-                    dst = os.path.join(custom_path, result['name'])
+                    dst = os.path.join(custom_path, name)
                     if os.path.exists(dst):
-                        base, ext = os.path.splitext(result['name'])
+                        base, ext = os.path.splitext(name)
                         dst = os.path.join(custom_path, f"{base}_1{ext}")
                     shutil.move(src, dst)
-                    count += 1
-                else:  # 0 或默认：待删除文件夹
+                    count += 1; records.append((src, dst))
+                else:  # 0 = 待删除文件夹
                     best_dir = os.path.dirname(best_path)
                     trash_dir = os.path.join(best_dir, "待删除"); os.makedirs(trash_dir, exist_ok=True)
                     if os.path.dirname(src) != best_dir:
                         sub_dir = os.path.join(trash_dir, os.path.basename(os.path.dirname(src)))
                         os.makedirs(sub_dir, exist_ok=True)
-                        shutil.move(src, os.path.join(sub_dir, result['name']))
+                        dst = os.path.join(sub_dir, name)
                     else:
-                        shutil.move(src, os.path.join(trash_dir, result['name']))
-                    count += 1
+                        dst = os.path.join(trash_dir, name)
+                    shutil.move(src, dst)
+                    count += 1; records.append((src, dst))
             except Exception:
                 continue
-        return count
+        return count, records
+
+    def restore_sharpest_only(self, records, output_mode=0):
+        """撤销 keep_sharpest_only，将文件移回原位置"""
+        restored = 0
+        for src, dst in records:
+            if output_mode == 1:
+                # 回收站：用 FO_UNDELETE 还原
+                try:
+                    import ctypes
+                    from ctypes import wintypes
+                    class SHFILEOPSTRUCTW(ctypes.Structure):
+                        _fields_ = [
+                            ("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT),
+                            ("pFrom", wintypes.LPCWSTR), ("pTo", wintypes.LPCWSTR),
+                            ("fFlags", wintypes.USHORT), ("fAnyOperationsAborted", wintypes.BOOL),
+                            ("hNameMappings", wintypes.LPVOID), ("lpszProgressTitle", wintypes.LPVOID),
+                        ]
+                    FO_UNDELETE = 7
+                    pFrom = src + '\0\0'
+                    op = SHFILEOPSTRUCTW()
+                    op.wFunc = FO_UNDELETE
+                    op.pFrom = pFrom
+                    op.fFlags = 0x40 | 0x10 | 0x4 | 0x400  # FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+                    ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+                    restored += 1
+                except Exception:
+                    continue
+            elif dst and os.path.exists(dst):
+                os.makedirs(os.path.dirname(src), exist_ok=True)
+                shutil.move(dst, src)
+                restored += 1
+        return restored
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -820,6 +865,12 @@ class RankingCard(CardWidget):
             ls = f"⚠ EXIF失败 ({fp[0]},{fp[1]})"
         fl = CaptionLabel(ls)
         view.addWidget(fl)
+        exif_shot = result.get('exif_info', {}).get('exif_shot', '')
+        self._exif_lbl = CaptionLabel(exif_shot) if exif_shot else None
+        if self._exif_lbl:
+            self._exif_lbl.setStyleSheet("color: #88889a;")
+            self._exif_lbl.setVisible(RankingPage._show_exif)
+            view.addWidget(self._exif_lbl)
 
         # 拖拽指示器 (竖线)
         self.drop_indicator = QFrame(self)
@@ -997,6 +1048,7 @@ class RankingPage(QFrame):
     _user_cols = 0  # 0=auto, >0=用户手动设置的全局列数
     _wheel_accum = 0  # 滚轮累积量，用于平滑步进
     _use_full_thumb = False  # 排名缩略图是否显示原图而非裁切区域
+    _show_exif = False  # 是否显示 EXIF 拍摄参数
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1005,6 +1057,7 @@ class RankingPage(QFrame):
         self.results = []; self._thumb_px = 280
         self._cards = []
         self._cols = RankingPage._user_cols or 3
+        self._results_stale = False
         self._setup_ui()
 
     def _setup_ui(self):
@@ -1017,6 +1070,9 @@ class RankingPage(QFrame):
         self.add_photos_btn = PushButton("追加照片");self.add_photos_btn.setIcon(FI.ADD.icon())
         self.add_photos_btn.clicked.connect(self.addPhotosRequested.emit)
         bar.addWidget(self.add_photos_btn)
+        self.exif_btn = TogglePushButton("EXIF"); self.exif_btn.setIcon(FI.CAMERA.icon())
+        self.exif_btn.clicked.connect(self._toggle_exif)
+        bar.addWidget(self.exif_btn)
         self.reprocess_btn = PushButton("重新框选"); self.reprocess_btn.setIcon(FI.SYNC.icon())
         self.reprocess_btn.clicked.connect(self.reprocessRequested.emit)
         bar.addWidget(self.reprocess_btn)
@@ -1050,17 +1106,30 @@ class RankingPage(QFrame):
         self.top_lbl.setText("排名 · 处理中...")
 
     def set_results(self, results):
-        self.results = results; self._cols = self._auto_cols(); self._build_grid()
+        self.results = results; self._cols = self._auto_cols()
+        self._results_stale = True
+        if self.isVisible():
+            self._build_grid()
+            self._results_stale = False
         self._update_keep_btn()
 
     def _update_keep_btn(self):
-        kept = getattr(getattr(self, 'batch', None), 'kept', False)
-        if kept:
-            self.keep_btn.setText("已成功移除")
+        batch = getattr(self, 'batch', None)
+        if batch and getattr(batch, '_undo_records', None):
+            self.keep_btn.setText("撤销移除")
+            self.keep_btn.setEnabled(True)
+        elif batch and batch.kept:
+            self.keep_btn.setText("已移除")
             self.keep_btn.setEnabled(False)
         else:
             self.keep_btn.setText("仅保留最清晰")
             self.keep_btn.setEnabled(True)
+
+    def _toggle_exif(self):
+        RankingPage._show_exif = not RankingPage._show_exif
+        if self.results:
+            self._build_grid()
+        self.exif_btn.setText("EXIF" if not RankingPage._show_exif else "✓ EXIF")
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
@@ -1076,9 +1145,10 @@ class RankingPage(QFrame):
         super().showEvent(event)
         if self.results:
             new_cols = self._auto_cols()
-            if new_cols != self._cols:
+            if self._results_stale or new_cols != self._cols:
                 self._cols = new_cols
                 self._build_grid()
+                self._results_stale = False
 
     def _auto_cols(self):
         if RankingPage._user_cols > 0:
@@ -1831,7 +1901,7 @@ class MainWindow(MSFluentWindow):
             InfoBar.error("错误", f"处理出错: {msg[:200]}", duration=5000, parent=self)
             self.all_batches_page.refresh()
 
-        mw = int(self._workers_card.comboBox.currentText())
+        mw = min(min(int(self._workers_card.comboBox.currentText()), os.cpu_count() or 4), os.cpu_count() or 4)
         batch.start(on_progress, on_done, on_error, max_workers=mw)
 
     def _on_manual_for_exif_fail(self, bid, failed_results):
@@ -1884,54 +1954,23 @@ class MainWindow(MSFluentWindow):
             InfoBar.warning("提示", f"共 {total} 张, pHash 分组可能需要一段时间", duration=4000, parent=self)
             QApplication.processEvents()
 
-        # 读取 DateTimeOriginal 并按时间排序
-        exif = self._bm.get(list(self._bm.batches.keys())[0] if self._bm.batches else None)
-        picker = RawSharpnessPicker()
-        et_path = picker._find_exiftool()
-        time_map = {}
-        batch_size_limit = 50
-        try:
-            import subprocess, json
-            if et_path:
-                # 分批调用 ExifTool, 避免命令行过长
-                for i in range(0, len(all_files), 200):
-                    chunk = all_files[i:i+200]
-                    r = subprocess.run([et_path, '-json', '-DateTimeOriginal'] + chunk,
-                                       capture_output=True, text=True, timeout=120,
-                                       stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
-                    for entry in json.loads(r.stdout):
-                        ts = entry.get('DateTimeOriginal', '')
-                        time_map[entry.get('SourceFile', '')] = ts
-                QApplication.processEvents()
-        except Exception:
-            pass
-
-        # 按时间排序, 无时间戳的放最后按文件名排序
-        def sort_key(fp):
-            ts = time_map.get(fp, '')
-            if ts:
-                try:
-                    import datetime
-                    return datetime.datetime.strptime(ts, '%Y:%m:%d %H:%M:%S').timestamp()
-                except Exception:
-                    pass
-            return os.path.getmtime(fp)
-        sorted_files = sorted(all_files, key=sort_key)
-
         # 从设置读取分组参数
         threshold = self._phash_threshold_card.slider.value()
 
-        # 后台线程 pHash 分组（显示取消按钮）
+        # 后台线程 ScanWorker：读 EXIF 时间 + 排序 + pHash 分组
+        picker = RawSharpnessPicker()
+        et_path = picker._find_exiftool()
         self._scanning_total = total
         self._dash.select_btn.setVisible(False)
         self._dash.folder_btn.setVisible(False)
         self._dash.cancel_btn.setVisible(True)
         self._dash.cancel_btn.setEnabled(True)
         self._dash.cancel_btn.setText("取消扫描")
-        self._dash.scanning_lbl.setText(f"分析进度: 0/{total}")
-        self._phash_worker = PhashWorker(sorted_files, threshold, batch_size=50)
-        self._phash_worker.progress.connect(lambda c, t: self._dash.scanning_lbl.setText(
-            f"分析进度: {c}/{t}"))
+        self._dash.scanning_lbl.setText(f"准备扫描 {total} 张...")
+        self._phash_worker = ScanWorker(all_files, et_path, threshold, batch_size=50)
+        self._phash_worker.progress.connect(lambda c, t, p: (
+            p and self._dash.scanning_lbl.setText(p),
+            c > 0 and self._dash.scanning_lbl.setText(f"分析进度: {c}/{t}")))
         self._phash_worker.finished.connect(self._on_phash_done)
         self._phash_worker.error.connect(lambda msg: (
             InfoBar.error("分析出错", msg[:200], duration=5000, parent=self),
@@ -1972,7 +2011,7 @@ class MainWindow(MSFluentWindow):
         crop = self._dash.crop_size
         picker = RawSharpnessPicker()
         cancel_flag = threading.Event()
-        mw = int(self._workers_card.comboBox.currentText())
+        mw = min(min(int(self._workers_card.comboBox.currentText()), os.cpu_count() or 4), os.cpu_count() or 4)
         self._scan_worker = ProcessWorker(picker, all_files, crop, cancel_flag,
                                            max_workers=mw)
         self._scan_worker.progress.connect(lambda c, t, f: self._dash.set_progress(c, t, f))
@@ -2156,7 +2195,7 @@ class MainWindow(MSFluentWindow):
             InfoBar.error("错误", f"处理出错: {msg[:200]}", duration=5000, parent=self)
             self.all_batches_page.refresh()
 
-        mw = int(self._workers_card.comboBox.currentText())
+        mw = min(min(int(self._workers_card.comboBox.currentText()), os.cpu_count() or 4), os.cpu_count() or 4)
         b.start(on_progress, on_done, on_error, max_workers=mw)
 
     def _output_config(self):
@@ -2201,7 +2240,7 @@ class MainWindow(MSFluentWindow):
         picker = RawSharpnessPicker()
         new_results = picker.process_files(new_files, crop_size=b.crop_size,
                                             manual_center=b.manual_center,
-                                            max_workers=int(self._workers_card.comboBox.currentText()))
+                                            max_workers=min(int(self._workers_card.comboBox.currentText()), os.cpu_count() or 4))
         all_results = old_results + new_results
         all_results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
         b.results = all_results; b.picker.results = all_results
@@ -2236,7 +2275,7 @@ class MainWindow(MSFluentWindow):
         picker = RawSharpnessPicker()
         new_results = picker.process_files(new_files, crop_size=b.crop_size,
                                             manual_center=b.manual_center,
-                                            max_workers=int(self._workers_card.comboBox.currentText()))
+                                            max_workers=min(int(self._workers_card.comboBox.currentText()), os.cpu_count() or 4))
         all_results = old_results + new_results
         all_results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
         b.results = all_results; b.picker.results = all_results
@@ -2250,11 +2289,22 @@ class MainWindow(MSFluentWindow):
     def _on_keep_batch(self, batch_id):
         b = self._bm.get(batch_id)
         if not b: return
+        if getattr(b, '_undo_records', None):
+            # 撤销模式
+            n = b.picker.restore_sharpest_only(b._undo_records, output_mode=b._undo_mode if hasattr(b, '_undo_mode') else 0)
+            b._undo_records = None
+            b.kept = False
+            if batch_id in self._batch_pages:
+                _, ranking = self._batch_pages[batch_id]; ranking._update_keep_btn()
+            InfoBar.success("完成", f"已还原 {n} 张照片", duration=3000, parent=self)
+            return
         mode, path = self._output_config()
         labels = {0: "待删除文件夹", 1: "回收站", 2: path or "自定义路径"}
-        n = b.picker.keep_sharpest_only(output_mode=mode, custom_path=path)
+        n, records = b.picker.keep_sharpest_only(output_mode=mode, custom_path=path)
         if n:
             b.kept = True
+            b._undo_records = records
+            b._undo_mode = mode
             if batch_id in self._batch_pages:
                 _, ranking = self._batch_pages[batch_id]; ranking._update_keep_btn()
             InfoBar.success("完成", f"已移动 {n} 张到「{labels.get(mode, '待删除')}」", duration=3000, parent=self)
@@ -2327,8 +2377,16 @@ class MainWindow(MSFluentWindow):
         labels = {0: "待删除文件夹", 1: "回收站", 2: path or "自定义路径"}
         total = 0
         for b in self._bm.all_batches():
-            if b.status == 'done':
-                total += b.picker.keep_sharpest_only(output_mode=mode, custom_path=path)
+            if b.status == 'done' and not getattr(b, '_undo_records', None):
+                n, records = b.picker.keep_sharpest_only(output_mode=mode, custom_path=path)
+                if n:
+                    total += n
+                    b.kept = True
+                    b._undo_records = records
+                    b._undo_mode = mode
+                    for bid, (page, ranking) in self._batch_pages.items():
+                        if ranking.batch is b:
+                            ranking._update_keep_btn()
         if total:
             InfoBar.success("完成", f"共移动 {total} 张到「{labels.get(mode, '待删除')}」", duration=3000, parent=self)
         else:
@@ -2388,14 +2446,16 @@ class ProcessWorker(QThread):
             import traceback; self.error.emit(traceback.format_exc())
 
 
-class PhashWorker(QThread):
-    progress = pyqtSignal(int, int)   # current, total
-    finished = pyqtSignal(list)       # groups
+class ScanWorker(QThread):
+    """扫描后台线程：读 EXIF 时间 → 排序 → pHash 分组"""
+    progress = pyqtSignal(int, int, str)  # current, total, phase
+    finished = pyqtSignal(list)           # groups
     error = pyqtSignal(str)
 
-    def __init__(self, files, threshold, batch_size=50, parent=None):
+    def __init__(self, all_files, et_path, threshold, batch_size=50, parent=None):
         super().__init__(parent)
-        self._files = files
+        self._files = all_files
+        self._et_path = et_path
         self._threshold = threshold
         self._batch_size = batch_size
         self._cancel = threading.Event()
@@ -2405,22 +2465,49 @@ class PhashWorker(QThread):
 
     def run(self):
         try:
-            hashes = []
             n = len(self._files)
-            for i, f in enumerate(self._files):
+            # Phase 1: 读取 EXIF 时间
+            time_map = {}
+            if self._et_path:
+                import subprocess, json, datetime
+                self.progress.emit(0, n, "读取拍摄时间...")
+                for i in range(0, n, 200):
+                    if self._cancel.is_set():
+                        return
+                    chunk = self._files[i:i+200]
+                    try:
+                        r = subprocess.run([self._et_path, '-json', '-DateTimeOriginal'] + chunk,
+                                           capture_output=True, text=True, timeout=120,
+                                           stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+                        for entry in json.loads(r.stdout):
+                            ts = entry.get('DateTimeOriginal', '')
+                            if ts:
+                                try:
+                                    time_map[entry.get('SourceFile', '')] = datetime.datetime.strptime(
+                                        ts, '%Y:%m:%d %H:%M:%S').timestamp()
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+            # 按时间排序
+            sorted_files = sorted(self._files, key=lambda fp: time_map.get(fp, os.path.getmtime(fp)))
+
+            # Phase 2: pHash + 分组
+            hashes = []
+            for i, f in enumerate(sorted_files):
                 if self._cancel.is_set():
                     return
                 h = phash(f)
                 hashes.append(0 if h is None else h)
-                self.progress.emit(i + 1, n)
-            groups = [[self._files[0]]]
+                self.progress.emit(i + 1, n, "pHash 分析" if i % 5 == 0 else "")
+            groups = [[sorted_files[0]]]
             for i in range(1, n):
                 if self._cancel.is_set():
                     return
                 dist = hamming_distance(hashes[i], hashes[i - 1])
                 if dist >= self._threshold or len(groups[-1]) >= self._batch_size:
                     groups.append([]) if len(groups[-1]) >= 1 else groups[-1].clear()
-                groups[-1].append(self._files[i])
+                groups[-1].append(sorted_files[i])
             self.finished.emit(groups)
         except Exception:
             import traceback; self.error.emit(traceback.format_exc())
