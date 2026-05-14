@@ -328,40 +328,63 @@ class RawSharpnessPicker:
                 if 0 < fx < rw and 0 < fy < rh: return (fx, fy)
                 if 0 < fy < rw and 0 < fx < rh: return (fy, fx)
 
-        # Canon: 部分机型提供 AF 区域坐标（0-65535 范围，需要归一化）
-        afx = d.get('AFAreaXPosition') or d.get('AFAreaXPos') or d.get('AFXPosition')
-        afy = d.get('AFAreaYPosition') or d.get('AFAreaYPos') or d.get('AFYPosition')
-        iw = int(float(str(d.get('AFImageWidth',
-                 d.get('ImageWidth', d.get('SourceImageWidth', 0))))))
-        ih = int(float(str(d.get('AFImageHeight',
-                 d.get('ImageHeight', d.get('SourceImageHeight', 0))))))
-        if afx is not None and afy is not None:
+        # 获取图像尺寸（用 ImageWidth，偏移量基于整图中心）
+        iw = int(float(str(d.get('ImageWidth',
+                 d.get('AFImageWidth', d.get('SourceImageWidth', 0))))))
+        ih = int(float(str(d.get('ImageHeight',
+                 d.get('AFImageHeight', d.get('SourceImageHeight', 0))))))
+        if iw <= 0 or ih <= 0:
             try:
-                fx, fy = int(float(str(afx))), int(float(str(afy)))
-                if iw > 0 and ih > 0:
-                    # Canon 坐标可能是 0-65535 相对值，需要归一化到像素
-                    if fx > iw * 2: fx = fx * iw // 65535
-                    if fy > ih * 2: fy = fy * ih // 65535
-                    if 0 < fx < iw and 0 < fy < ih:
-                        return (fx, fy)
-            except (ValueError, TypeError, AttributeError):
+                from PIL import Image as _PILImg
+                with _PILImg.open(image_path) as _pi:
+                    iw, ih = _pi.size
+            except Exception:
                 pass
 
-        # Canon/Fuji: AFPointSelected (数值或字符串)
-        if iw > 0 and ih > 0:
-            aps = d.get('AFPointSelected', '')
-            if aps and isinstance(aps, str):
-                try:
-                    pts = aps.replace('AFPoint:', '').strip()
-                    if pts.isdigit():
-                        idx = int(pts)
-                        grid = {0: (0.5, 0.5), 1: (0.2, 0.2), 2: (0.5, 0.2), 3: (0.8, 0.2),
-                                4: (0.2, 0.5), 5: (0.5, 0.5), 6: (0.8, 0.5),
-                                7: (0.2, 0.8), 8: (0.5, 0.8), 9: (0.8, 0.8)}
-                        if idx in grid:
-                            return (int(grid[idx][0] * iw), int(grid[idx][1] * ih))
-                except Exception:
-                    pass
+        # Canon: 偏移量是像素值，以图像中心为原点 (X向右, Y向下为正)
+        # 用法: FocusXY = CenterXY + OffsetXY
+        afx_arr = d.get('AFAreaXPositions', '')
+        afy_arr = d.get('AFAreaYPositions', '')
+        if afx_arr and afy_arr and iw > 0 and ih > 0:
+            try:
+                xs = list(map(int, afx_arr.split()))
+                ys = list(map(int, afy_arr.split()))
+                n_pts = min(len(xs), len(ys))
+                # 获取合焦的点索引（AFPointsInFocus 为1-based）
+                af_focus = d.get('AFPointsInFocus', '')
+                focus_idx = []
+                if isinstance(af_focus, int):
+                    if af_focus >= 1: focus_idx = [af_focus - 1]
+                elif isinstance(af_focus, str) and af_focus.strip():
+                    focus_idx = [int(x) - 1 for x in af_focus.replace(',', ' ').split() if x.strip().isdigit()]
+                # 单点模式回退到 AFPointsSelected
+                if not focus_idx:
+                    af_sel = d.get('AFPointsSelected', '')
+                    if isinstance(af_sel, int):
+                        if af_sel >= 1: focus_idx = [af_sel - 1]
+                    elif isinstance(af_sel, str) and af_sel.strip():
+                        focus_idx = [int(x) - 1 for x in af_sel.replace(',', ' ').split() if x.strip().isdigit()]
+                # Flexizone Single: 值为0但数据在索引0（ValidAFPoints=1）
+                if not focus_idx and xs and (xs[0] != 0 or ys[0] != 0):
+                    focus_idx = [0]
+                # 从 AFAreaXPositions 取偏移量（像素），加图像中心得最终坐标
+                sx = [xs[i] for i in focus_idx if 0 <= i < n_pts]
+                sy = [ys[i] for i in focus_idx if 0 <= i < n_pts]
+                if sx and sy:
+                    sx.sort(); sy.sort()
+                    cx, cy = sx[len(sx)//2], sy[len(sy)//2]
+                    fx = iw // 2 + cx
+                    fy = ih // 2 + cy
+                    # 对齐 rawpy.postprocess auto_rotate
+                    orient = d.get('Orientation', '')
+                    if '90 CW' in orient:
+                        fx, fy = fy, iw - 1 - fx
+                        if 0 < fx < ih and 0 < fy < iw:
+                            return (fx, fy)
+                    elif 0 < fx < iw and 0 < fy < ih:
+                        return (fx, fy)
+            except Exception:
+                pass
 
         # Olympus / OM System / 部分松下: 可能是 "x y" 字符串形式
         for tag in ['FocusPosition', 'PictureFocusPoint', 'AFPointPosition']:
@@ -392,7 +415,9 @@ class RawSharpnessPicker:
                   'AFAreaXPosition', 'AFAreaYPosition', 'FocusPosition',
                   'AFImageWidth', 'AFImageHeight', 'AFPointsInFocus',
                   'FNumber', 'ExposureTime', 'ISO', 'FocalLength',
-                  'AFPointSelected', 'AFAreaMode']:
+                  'AFPointSelected', 'AFAreaMode', 'AFAreaXPos', 'AFAreaYPos',
+                  'AFXPosition', 'AFYPosition', 'AFAreaXPositions', 'AFAreaYPositions',
+                  'AFPointsSelected']:
             if k in d: result[k] = d[k]
         return result
 
@@ -848,11 +873,11 @@ class RankingCard(CardWidget):
             ls = f"焦点 EXIF ({fp[0]},{fp[1]})"
         elif ei.get('FocusPosition'):
             ls = f"焦点 EXIF ({fp[0]},{fp[1]})"
+        elif exif_success:
+            ls = f"EXIF ({fp[0]},{fp[1]})"
         elif ei.get('AFPointsInFocus'):
             afp = str(ei['AFPointsInFocus'])
             ls = f"网格 ({fp[0]},{fp[1]})"
-        elif exif_success:
-            ls = f"EXIF ({fp[0]},{fp[1]})"
         else:
             ls = f"⚠ EXIF失败 ({fp[0]},{fp[1]})"
         fl = CaptionLabel(ls)
