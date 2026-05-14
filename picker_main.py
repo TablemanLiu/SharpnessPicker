@@ -1410,7 +1410,7 @@ class AllBatchesPage(QFrame):
     def _thumb(self, batch, size):
         thumb = QLabel(); thumb.setFixedSize(size, size); thumb.setScaledContents(True)
         thumb.setAlignment(Qt.AlignCenter)
-        # 原图缩略图模式：用冠军照片的原图缩略图
+        # 完整原图缩略图模式：用冠军照片的完整原图缩略图
         mode = RankingPage._thumb_mode
         if mode >= 1 and batch.status == "done":
             # 原图模式：获取首张照片路径
@@ -1697,11 +1697,11 @@ class MainWindow(MSFluentWindow):
             "自动扫描相似照片时的依据，值越小越严格（1=近乎相同, 30=很宽松）",
             settings_inner)
         grouping_group.addSettingCard(self._phash_threshold_card)
-        thumb_opts = ["裁切区域（默认）", "原图缩略图", "原图+裁切"]
+        thumb_opts = ["裁切区域", "完整原图", "原图+裁切（默认）"]
         self._thumb_full_card = ComboBoxSettingCard(
-            OptionsConfigItem("Display", "ThumbMode", "裁切区域（默认）", OptionsValidator(thumb_opts)),
+            OptionsConfigItem("Display", "ThumbMode", "原图+裁切（默认）", OptionsValidator(thumb_opts)),
             FI.PHOTO, "缩略图模式",
-            "裁切区域：显示对焦裁切区域；原图缩略图：显示原图居中裁切",
+            "裁切区域 - 对焦裁切区域；完整原图 - 原图（裁切成正方形显示）；原图+裁切 - 全部历史界面为原图，排名界面为裁切",
             thumb_opts, settings_inner)
         grouping_group.addSettingCard(self._thumb_full_card)
         self._recursive_card = SwitchSettingCard(
@@ -2886,7 +2886,7 @@ def load_batch_results(info):
 def _reload_thumbs(win, mode):
     """切换缩略图模式时重新加载所有页面（mode: 0=裁切, 1=原图, 2=原图+裁切）"""
     RankingPage._thumb_mode = mode
-    labels = {0: "裁切区域", 1: "原图缩略图", 2: "原图+裁切"}
+    labels = {0: "裁切区域", 1: "完整原图缩略图", 2: "原图+裁切"}
     n = sum(1 for _, r in win._batch_pages.values() if r.results)
     if n > 0:
         from PyQt5.QtWidgets import QApplication
@@ -3016,7 +3016,7 @@ def main():
     window._notify_card.switchButton.setChecked(notify_saved)
     app.setProperty('notify_enabled', notify_saved)
 
-    # ── 分组设置（在批次恢复之后才触发原图缩略图加载） ──
+    # ── 分组设置（在批次恢复之后才触发完整原图缩略图加载） ──
     phash_threshold = settings.get('phash_threshold', 10)
     window._phash_threshold_card.slider.setValue(phash_threshold)
 
@@ -3030,7 +3030,7 @@ def main():
             info = window._bm.restore_batch(bd)
             window._add_batch_nav(info.id, info.name)
 
-    # ── 原图缩略图模式 ──
+    # ── 完整原图缩略图模式 ──
     thumb_idx = settings.get('thumb_full', 0)
     RankingPage._thumb_mode = thumb_idx
     window._thumb_full_card.comboBox.setCurrentIndex(thumb_idx)
