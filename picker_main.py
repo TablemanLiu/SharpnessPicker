@@ -191,12 +191,17 @@ class MainWindow(MSFluentWindow):
             FI.SPEED_HIGH, "并发任务数", "同时处理的照片数量（越高越快但占内存）",
             workers, settings_inner)
         processing_group.addSettingCard(self._workers_card)
-        exif_opts = ["自动网格搜索", "手动框选"]
-        self._exif_fail_card = ComboBoxSettingCard(
-            OptionsConfigItem("Processing", "ExifFallback", "自动网格搜索", OptionsValidator(exif_opts)),
-            FI.SEARCH, "EXIF 提取失败时", "自动用网格搜索定位；或改为手动框选并重新处理",
-            exif_opts, settings_inner)
-        processing_group.addSettingCard(self._exif_fail_card)
+        detect_opts = ["整图清晰度", "手动框选"]
+        self._detect_card = ComboBoxSettingCard(
+            OptionsConfigItem("Processing", "DetectMode", "手动框选", OptionsValidator(detect_opts)),
+            FI.SEARCH, "备选检测模式", "整图清晰度：对全图整体清晰度评分；手动框选：弹窗手动选焦点",
+            detect_opts, settings_inner)
+        processing_group.addSettingCard(self._detect_card)
+        self._no_exif_card = SwitchSettingCard(
+            FI.ZOOM, "强制不使用EXIF焦点",
+            "开启后完全忽略EXIF对焦点，仅用备选检测模式检测",
+            ConfigItem("Processing", "ForceNoExif", False), settings_inner)
+        processing_group.addSettingCard(self._no_exif_card)
         sl.addWidget(processing_group)
 
         # ── 分组 ──
@@ -326,15 +331,14 @@ class MainWindow(MSFluentWindow):
                 "「仅保留最清晰」执行后按钮变为「撤销删除」，可一键还原。",
                 "追加照片 —— 向当前批次添加新照片（自动去重，只处理新增的）。",
             ]),
-            ("对焦点检测", [
-                "自动模式通过 ExifTool 读取索尼相机 MakerNote 中的对焦点坐标。",
-                "ExifTool 需单独安装并放在系统 PATH 或程序同目录下。",
-                "由于不同机型 EXIF 格式存在差异，对焦点检测可能不准确，请自行判断结果是否合理。",
-                "对焦点读取失败时自动回退到网格采样法搜索最清晰区域。",
-                "可从设置中开启「手动对焦」，由你亲自框选对焦区域。",
+            ("检测模式", [
+                "整图方差 —— 对整张照片计算 Laplacian 方差，无需对焦点，速度快。",
+                "手动框选 —— 处理前弹出框选界面，由你亲自指定对焦区域。",
+                "强制不使用EXIF —— 开关开启后完全跳过 ExifTool 对焦点读取。",
             ]),
-            ("裁切区域", [
-                "默认裁切尺寸 600×600 像素，可在首页滑块或设置中调整。",
+            ("裁切与评分", [
+                "裁切区域仅「手动框选」模式有效，尺寸可在首页滑块或设置中调整。",
+                "整图方差模式不裁切，直接对全图评分。",
                 "裁切区域越大 Laplacian 方差计算范围越广（但也更慢）。",
             ]),
             ("批量管理", [
@@ -349,10 +353,10 @@ class MainWindow(MSFluentWindow):
                 "扫描子文件夹 —— 设置中可开启/关闭递归遍历。",
             ]),
             ("设置说明", [
-                "裁切尺寸 —— Laplacian 评分的采样区域大小。",
-                "EXIF 失败时 —— 自动网格搜索或手动框选。",
+                "裁切尺寸 —— 评分区域大小（仅手动框选模式有效）。",
+                "检测模式 —— 整图方差（全图评分）或手动框选（先选焦点再处理）。",
+                "强制不使用EXIF焦点 —— 开启后彻底跳过 ExifTool，仅用所选模式。",
                 "并发任务数 —— 同时处理的照片数，建议不超过 CPU 核心数。",
-                "仅保留最清晰行为 —— 移到「待删除」文件夹 / 回收站 / 自定义路径。",
                 "主题模式 —— 深色 / 浅色 / 跟随系统。",
                 "云母效果 —— Windows 11 半透明背景材质。",
                 "通知音效 —— 任务完成时播放提示音。",
@@ -397,7 +401,15 @@ class MainWindow(MSFluentWindow):
         name = f"{len(supported)} 张"
         crop = self._dash.crop_size; manual = self._dash.manual
         manual_center = None
-        if manual:
+
+        # 手动框选模式：先弹窗再运算，跳过 EXIF
+        if self._detect_card.comboBox.currentIndex() == 1:
+            dlg = ManualSelectDialog(supported[0], all_paths=supported, parent=self)
+            if dlg.exec_() == QDialog.Accepted and dlg.result():
+                cx, cy, side = dlg.result(); manual_center = (cx, cy)
+                if side >= 20: crop = side
+            else: InfoBar.info("提示", "已取消", duration=2000, parent=self); return
+        elif manual:
             dlg = ManualSelectDialog(supported[0], all_paths=supported, parent=self)
             if dlg.exec_() == QDialog.Accepted and dlg.result():
                 cx, cy, side = dlg.result(); manual_center = (cx, cy)
@@ -423,10 +435,10 @@ class MainWindow(MSFluentWindow):
             self.all_batches_page.refresh()
             # EXIF 失败提示
             failed = [r for r in results if not r.get('exif_success', True) and not r.get('error')]
-            if failed and self._exif_fail_card.comboBox.currentIndex() == 0:
-                InfoBar.warning("EXIF", f"{len(failed)} 张照片未提取到 EXIF 对焦点，已使用网格搜索替代",
+            if failed and self._detect_card.comboBox.currentIndex() == 0:
+                InfoBar.warning("EXIF", f"{len(failed)} 张照片未提取到 EXIF 对焦点，已使用备选方案（见设置）替代",
                                duration=4000, parent=self)
-            if failed and self._exif_fail_card.comboBox.currentIndex() == 1:
+            if failed and self._detect_card.comboBox.currentIndex() == 1:
                 from PyQt5.QtCore import QTimer as _Qtimer
                 _Qtimer.singleShot(300, lambda: self._on_manual_for_exif_fail(bid, failed))
             if self._jump_card.switchButton.isChecked():
@@ -438,13 +450,15 @@ class MainWindow(MSFluentWindow):
             self.all_batches_page.refresh()
 
         mw = int(self._workers_card.comboBox.currentText())
-        batch.start(on_progress, on_done, on_error, max_workers=mw)
+        grid_mode = min(self._detect_card.comboBox.currentIndex(), 1)
+        use_exif = False if manual_center else not self._no_exif_card.switchButton.isChecked()
+        batch.start(on_progress, on_done, on_error, max_workers=mw, use_exif=use_exif, grid_mode=grid_mode)
 
     def _on_manual_for_exif_fail(self, bid, failed_results):
         if not failed_results: return
         dlg = ManualSelectDialog(failed_results[0]['path'], parent=self)
         if dlg.exec_() == QDialog.Accepted and dlg.result():
-            cx, cy = dlg.result()
+            cx, cy, side = dlg.result()
             b = self._bm.get(bid)
             if b:
                 b.manual_center = (cx, cy)
@@ -557,8 +571,10 @@ class MainWindow(MSFluentWindow):
         picker = RawSharpnessPicker()
         cancel_flag = threading.Event()
         mw = int(self._workers_card.comboBox.currentText())
+        grid_mode = min(self._detect_card.comboBox.currentIndex(), 1)
+        use_exif = not self._no_exif_card.switchButton.isChecked()
         self._scan_worker = ProcessWorker(picker, all_files, crop, cancel_flag,
-                                           max_workers=mw)
+                                           max_workers=mw, grid_mode=gm)
         self._scan_worker.progress.connect(lambda c, t, f: self._dash.set_progress(c, t, f))
         self._scan_worker.progress.connect(lambda c, t, f: self._dash.scanning_lbl.setText(
             f"处理中: {c}/{t}"))
@@ -798,9 +814,12 @@ class MainWindow(MSFluentWindow):
         # 只处理新增的照片
         old_results = list(b.results)
         picker = RawSharpnessPicker()
+        grid_mode = min(self._detect_card.comboBox.currentIndex(), 1)
+        use_exif = not self._no_exif_card.switchButton.isChecked()
         new_results = picker.process_files(new_files, crop_size=b.crop_size,
                                             manual_center=b.manual_center,
-                                            max_workers=int(self._workers_card.comboBox.currentText()))
+                                            max_workers=int(self._workers_card.comboBox.currentText()),
+                                            grid_mode=gm)
         all_results = old_results + new_results
         all_results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
         b.results = all_results; b.picker.results = all_results
@@ -833,9 +852,12 @@ class MainWindow(MSFluentWindow):
         # 只处理新增的照片
         old_results = list(b.results)
         picker = RawSharpnessPicker()
+        grid_mode = min(self._detect_card.comboBox.currentIndex(), 1)
+        use_exif = not self._no_exif_card.switchButton.isChecked()
         new_results = picker.process_files(new_files, crop_size=b.crop_size,
                                             manual_center=b.manual_center,
-                                            max_workers=int(self._workers_card.comboBox.currentText()))
+                                            max_workers=int(self._workers_card.comboBox.currentText()),
+                                            grid_mode=gm)
         all_results = old_results + new_results
         all_results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
         b.results = all_results; b.picker.results = all_results
@@ -1150,6 +1172,10 @@ def main():
     app.setProperty('notify_enabled', notify_saved)
 
     # ── 分组设置（在批次恢复之后才触发完整原图缩略图加载） ──
+    detect_mode = settings.get('detect_mode', 0)
+    window._detect_card.comboBox.setCurrentIndex(detect_mode)
+    force_no_exif = settings.get('force_no_exif', False)
+    window._no_exif_card.switchButton.setChecked(force_no_exif)
     phash_threshold = settings.get('phash_threshold', 10)
     window._phash_threshold_card.slider.setValue(phash_threshold)
 
@@ -1217,6 +1243,8 @@ def main():
             'sound_idx': window._sound_card.comboBox.currentIndex(),
             'cleanup': ci,
             'notify': window._notify_card.switchButton.isChecked(),
+            'detect_mode': window._detect_card.comboBox.currentIndex(),
+            'force_no_exif': window._no_exif_card.switchButton.isChecked(),
             'phash_threshold': window._phash_threshold_card.slider.value(),
             'thumb_full': window._thumb_full_card.comboBox.currentIndex(),
             'recursive': window._recursive_card.switchButton.isChecked(),

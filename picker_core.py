@@ -446,6 +446,29 @@ class RawSharpnessPicker:
                 if score > best_score: best_score, best_center = score, (x, y)
         return best_center
 
+    def _grid_search_refine(self, rgb, coarse_center, refine_step=50, refine_range=200, sample_size=150):
+        """在粗网格结果周围精细搜索"""
+        h, w = rgb.shape[:2]
+        cx, cy = coarse_center
+        best_score, best_center = -1, coarse_center
+        half = sample_size // 2
+        x_start = max(half, cx - refine_range)
+        x_end = min(w - half, cx + refine_range)
+        y_start = max(half, cy - refine_range)
+        y_end = min(h - half, cy + refine_range)
+        for y in range(y_start, y_end, refine_step):
+            for x in range(x_start, x_end, refine_step):
+                region = rgb[y - half:y + half, x - half:x + half]
+                score = self.calculate_sharpness(region)
+                if score > best_score: best_score, best_center = score, (x, y)
+        return best_center
+
+    def _full_image_sharpness(self, rgb):
+        """对整图计算拉普拉斯方差，返回 (分数, 图像中心)"""
+        h, w = rgb.shape[:2]
+        score = self.calculate_sharpness(rgb)
+        return score, (w // 2, h // 2)
+
     def extract_focus_region(self, image_path=None, focus_point=None, size=600, rgb=None):
         try:
             if rgb is None: rgb = self._load_rgb(image_path)
@@ -476,19 +499,29 @@ class RawSharpnessPicker:
         strong = lap_abs[lap_abs >= threshold]
         return float(strong.var()) if len(strong) >= 20 else 0.0
 
-    def _process_one(self, file_path, manual_center, crop_size):
+    def _process_one(self, file_path, manual_center, crop_size, grid_mode=0, use_exif=True):
+        """grid_mode: 0=粗网格, 1=整图方差, 2=粗网格→精细搜索"""
         try:
-            et = self._run_exiftool(file_path)
+            et = self._run_exiftool(file_path) if use_exif else None
             exif_ok = False
-            focus_point = manual_center if manual_center else self._exiftool_focus(file_path, et_data=et)
-            if focus_point is not None:
-                exif_ok = True
-            need_grid = (focus_point is None)
-            rgb = self._load_rgb(file_path) if need_grid else None
-            if need_grid: focus_point = self._grid_search_sharpest(file_path, rgb=rgb)
+            focus_point = manual_center if manual_center else (self._exiftool_focus(file_path, et_data=et) if use_exif else None)
+            exif_ok = (focus_point is not None)
+            rgb = self._load_rgb(file_path) if (exif_ok is False or grid_mode == 1) else None
+
+            if grid_mode == 1:
+                # 整图方差：不依赖焦点，直接对全图评分
+                sharpness, focus_point = self._full_image_sharpness(rgb)
+                region = rgb  # 整图为 region
+            else:
+                if not exif_ok:
+                    focus_point = self._grid_search_sharpest(file_path, rgb=rgb)
+                    if grid_mode == 2:
+                        focus_point = self._grid_search_refine(rgb, focus_point)
+                    rgb = None  # extract_focus_region 会重新加载
+                region = self.extract_focus_region(file_path, focus_point, size=crop_size, rgb=rgb)
+                sharpness = self.calculate_sharpness(region)
+
             exif_info = self._exiftool_meta(file_path, et_data=et)
-            region = self.extract_focus_region(file_path, focus_point, size=crop_size, rgb=rgb)
-            sharpness = self.calculate_sharpness(region)
             return {'path': file_path, 'name': os.path.basename(file_path),
                     'focus_point': focus_point, 'exif_info': exif_info,
                     'sharpness': sharpness, 'region': region,
@@ -500,13 +533,13 @@ class RawSharpnessPicker:
                     'crop_size': crop_size, 'error': True}
 
     def process_files(self, file_paths, progress_callback=None, manual_center=None,
-                      cancel_flag=None, crop_size=600, max_workers=4):
+                      cancel_flag=None, crop_size=600, max_workers=4, grid_mode=0, use_exif=True):
         from concurrent.futures import ThreadPoolExecutor, as_completed
         self.results = []
         if not file_paths: return self.results
         n = len(file_paths); done = [0]
         with ThreadPoolExecutor(max_workers=max(min(max_workers, n), 1)) as ex:
-            futs = {ex.submit(self._process_one, p, manual_center, crop_size): p for p in file_paths}
+            futs = {ex.submit(self._process_one, p, manual_center, crop_size, grid_mode, use_exif): p for p in file_paths}
             for fut in as_completed(futs):
                 if cancel_flag and cancel_flag(): ex.shutdown(wait=False, cancel_futures=True); break
                 r = fut.result(); self.results.append(r); done[0] += 1
