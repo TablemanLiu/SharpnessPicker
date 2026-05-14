@@ -43,7 +43,15 @@ def load_image_rgb(image_path):
         with rawpy.imread(image_path) as raw:
             return raw.postprocess(use_camera_wb=True, half_size=False, output_bps=8)
     else:
-        return np.array(PILImage.open(image_path).convert('RGB'))
+        pil = PILImage.open(image_path)
+        try:
+            from PIL import ImageOps
+            transposed = ImageOps.exif_transpose(pil)
+            if transposed is not None:
+                pil = transposed
+        except Exception:
+            pass
+        return np.array(pil.convert('RGB'))
 
 def region_to_pixmap(region, size):
     """numpy 区域数组 → 缩放 → QPixmap"""
@@ -217,7 +225,14 @@ def _load_phash_pixels(image_path):
             return None
     else:
         try:
-            pil = PILImage.open(image_path).convert('L')
+            pil = PILImage.open(image_path)
+            try:
+                from PIL import ImageOps
+                t = ImageOps.exif_transpose(pil)
+                if t is not None: pil = t
+            except Exception:
+                pass
+            pil = pil.convert('L')
         except Exception:
             return None
     try:
@@ -341,6 +356,24 @@ class RawSharpnessPicker:
             except Exception:
                 pass
 
+        # Nikon: AF 绝对坐标，以 AF 图像左上角为原点
+        # 用法: finalXY = AFAreaXY + padXY, 其中 pad = (整图 - AF图) / 2
+        afw = int(float(str(d.get('AFImageWidth', 0))))
+        afh = int(float(str(d.get('AFImageHeight', 0))))
+        nkx = d.get('AFAreaXPosition')
+        nky = d.get('AFAreaYPosition')
+        if nkx is not None and nky is not None and afw > 0 and afh > 0:
+            try:
+                nkx, nky = int(float(str(nkx))), int(float(str(nky)))
+                padx = (iw - afw) // 2
+                pady = (ih - afh) // 2
+                fx = nkx + padx
+                fy = nky + pady
+                if 0 < fx < iw and 0 < fy < ih:
+                    return (fx, fy)
+            except (ValueError, TypeError, AttributeError):
+                pass
+
         # Canon: 偏移量是像素值，以图像中心为原点 (X向右, Y向下为正)
         # 用法: FocusXY = CenterXY + OffsetXY
         afx_arr = d.get('AFAreaXPositions', '')
@@ -417,7 +450,8 @@ class RawSharpnessPicker:
                   'FNumber', 'ExposureTime', 'ISO', 'FocalLength',
                   'AFPointSelected', 'AFAreaMode', 'AFAreaXPos', 'AFAreaYPos',
                   'AFXPosition', 'AFYPosition', 'AFAreaXPositions', 'AFAreaYPositions',
-                  'AFPointsSelected']:
+                  'AFPointsSelected',
+                  'AFAreaXPosition', 'AFAreaYPosition']:
             if k in d: result[k] = d[k]
         return result
 
@@ -748,7 +782,15 @@ class FullPreviewDialog(FramelessDialog):
                 import rawpy
                 with rawpy.imread(image_path) as raw:
                     rgb = raw.postprocess(use_camera_wb=True, half_size=False, output_bps=8)
-            else: rgb = np.array(PILImage.open(image_path).convert('RGB'))
+            else:
+                pil = PILImage.open(image_path)
+                try:
+                    from PIL import ImageOps
+                    t = ImageOps.exif_transpose(pil)
+                    if t is not None: pil = t
+                except Exception:
+                    pass
+                rgb = np.array(pil.convert('RGB'))
             self._img_data = rgb; h, w, c = rgb.shape
             return QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888).copy()
         except Exception: return None
