@@ -1,3 +1,19 @@
+# SharpnessPicker - 从多张相似照片中自动挑选最清晰的一张
+# Copyright (C) 2025 N0mad49
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 import sys, os, time, json, shutil, threading, base64, io
 os.environ['QWIDGETS_TIPS'] = '0'
 import numpy as np
@@ -1137,15 +1153,31 @@ def main():
     phash_threshold = settings.get('phash_threshold', 10)
     window._phash_threshold_card.slider.setValue(phash_threshold)
 
-    # ── 恢复保存的批次 ──
+    # ── 恢复保存的批次（显示加载提示） ──
     if cleanup_idx != 0:  # 非「关闭即清空」模式才恢复
         saved = load_batches()
+        n_batches = len(saved)
+        window._dash.scanning_lbl.setText(f"正在加载 {n_batches} 个批次...")
+        window._dash.scanning_lbl.setVisible(True)
+        QApplication.processEvents()
         now = time.time()
+        valid_batches = []
         for bd in saved:
             if cleanup_idx == 1 and now - bd.get('timestamp', 0) > 86400:
-                continue  # 保留 24 小时: 跳过过期批次
+                continue
             info = window._bm.restore_batch(bd)
             window._add_batch_nav(info.id, info.name)
+            valid_batches.append(info)
+        # 立即加载所有批次结果（保证全部历史界面显示完整）
+        for i, info in enumerate(valid_batches):
+            if info.status == 'done':
+                window._dash.scanning_lbl.setText(f"加载结果: {i+1}/{len(valid_batches)}")
+                QApplication.processEvents()
+                load_batch_results(info)
+                if info.id in window._batch_pages:
+                    _, ranking = window._batch_pages[info.id]
+                    ranking.set_results(info.results)
+        window._dash.scanning_lbl.setVisible(False)
 
     # ── 完整原图缩略图模式 ──
     thumb_idx = settings.get('thumb_full', 0)
