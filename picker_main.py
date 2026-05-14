@@ -328,22 +328,40 @@ class RawSharpnessPicker:
                 if 0 < fx < rw and 0 < fy < rh: return (fx, fy)
                 if 0 < fy < rw and 0 < fx < rh: return (fy, fx)
 
-        # Canon: 部分机型提供 AF 区域坐标 + 图像尺寸
+        # Canon: 部分机型提供 AF 区域坐标（0-65535 范围，需要归一化）
         afx = d.get('AFAreaXPosition') or d.get('AFAreaXPos') or d.get('AFXPosition')
         afy = d.get('AFAreaYPosition') or d.get('AFAreaYPos') or d.get('AFYPosition')
-        afw = d.get('AFAreaWidth') or d.get('AFAreaHeight')
+        iw = int(float(str(d.get('AFImageWidth',
+                 d.get('ImageWidth', d.get('SourceImageWidth', 0))))))
+        ih = int(float(str(d.get('AFImageHeight',
+                 d.get('ImageHeight', d.get('SourceImageHeight', 0))))))
         if afx is not None and afy is not None:
             try:
                 fx, fy = int(float(str(afx))), int(float(str(afy)))
-                # 用 AF 区域尺寸推算图像尺寸，或直接用 ExifTool 的 ImageWidth/Height
-                iw = int(float(str(d.get('AFImageWidth',
-                         d.get('ImageWidth', d.get('SourceImageWidth', 0))))))
-                ih = int(float(str(d.get('AFImageHeight',
-                         d.get('ImageHeight', d.get('SourceImageHeight', 0))))))
-                if iw > 0 and ih > 0 and 0 < fx < iw and 0 < fy < ih:
-                    return (fx, fy)
+                if iw > 0 and ih > 0:
+                    # Canon 坐标可能是 0-65535 相对值，需要归一化到像素
+                    if fx > iw * 2: fx = fx * iw // 65535
+                    if fy > ih * 2: fy = fy * ih // 65535
+                    if 0 < fx < iw and 0 < fy < ih:
+                        return (fx, fy)
             except (ValueError, TypeError, AttributeError):
                 pass
+
+        # Canon/Fuji: AFPointSelected (数值或字符串)
+        if iw > 0 and ih > 0:
+            aps = d.get('AFPointSelected', '')
+            if aps and isinstance(aps, str):
+                try:
+                    pts = aps.replace('AFPoint:', '').strip()
+                    if pts.isdigit():
+                        idx = int(pts)
+                        grid = {0: (0.5, 0.5), 1: (0.2, 0.2), 2: (0.5, 0.2), 3: (0.8, 0.2),
+                                4: (0.2, 0.5), 5: (0.5, 0.5), 6: (0.8, 0.5),
+                                7: (0.2, 0.8), 8: (0.5, 0.8), 9: (0.8, 0.8)}
+                        if idx in grid:
+                            return (int(grid[idx][0] * iw), int(grid[idx][1] * ih))
+                except Exception:
+                    pass
 
         # Olympus / OM System / 部分松下: 可能是 "x y" 字符串形式
         for tag in ['FocusPosition', 'PictureFocusPoint', 'AFPointPosition']:
@@ -373,7 +391,8 @@ class RawSharpnessPicker:
         for k in ['FocusLocation', 'FocusFrameSize', 'AFPointSelected',
                   'AFAreaXPosition', 'AFAreaYPosition', 'FocusPosition',
                   'AFImageWidth', 'AFImageHeight', 'AFPointsInFocus',
-                  'FNumber', 'ExposureTime', 'ISO', 'FocalLength']:
+                  'FNumber', 'ExposureTime', 'ISO', 'FocalLength',
+                  'AFPointSelected', 'AFAreaMode']:
             if k in d: result[k] = d[k]
         return result
 
@@ -612,6 +631,7 @@ class BatchManager:
             region = base64_to_region(thumb_b64)
             if region is not None:
                 info.thumbnail = region_to_pixmap(region, 100)
+        info.champion = data.get('champion', '')
         # 结果留空，点进排名页时按需加载
         info.results = []
         info.picker.results = []
@@ -830,7 +850,7 @@ class RankingCard(CardWidget):
             ls = f"焦点 EXIF ({fp[0]},{fp[1]})"
         elif ei.get('AFPointsInFocus'):
             afp = str(ei['AFPointsInFocus'])
-            ls = f"网格 ({fp[0]},{fp[1]}) [{afp[:20]}]"
+            ls = f"网格 ({fp[0]},{fp[1]})"
         elif exif_success:
             ls = f"EXIF ({fp[0]},{fp[1]})"
         else:
@@ -1508,6 +1528,8 @@ class AllBatchesPage(QFrame):
             cv.addWidget(CaptionLabel(f"{len(b.files)} 张 · {time.strftime('%H:%M', time.localtime(b.timestamp))}"))
             if b.status == "done" and b.results:
                 cv.addWidget(CaptionLabel(f"冠军: {b.results[0]['name'][:20]}"))
+            elif b.status == "done" and getattr(b, 'champion', ''):
+                cv.addWidget(CaptionLabel(f"冠军: {b.champion[:20]}"))
             elif b.status == "error":
                 cv.addWidget(CaptionLabel(b.error_msg[:40]))
             def _on_card_click(e, bid=b.id, card=card):
@@ -1993,7 +2015,7 @@ class MainWindow(MSFluentWindow):
         self._dash.cancel_btn.setEnabled(True)
         self._dash.cancel_btn.setText("取消扫描")
         if total > 100:
-            InfoBar.warning("提示", f"共 {total} 张照片，处理期间不建议操作界面", duration=0, parent=self)
+            self._scan_warning = InfoBar.warning("提示", f"共 {total} 张照片，处理期间不建议操作界面", duration=-1, parent=self)
         self._dash.scanning_lbl.setText(f"处理 {total} 张...")
         self._phash_worker = PhashWorker(all_files, threshold, batch_size=50, et_path=et_path)
         self._phash_worker.progress.connect(lambda c, t: self._dash.scanning_lbl.setText(
@@ -2001,6 +2023,7 @@ class MainWindow(MSFluentWindow):
         self._phash_worker.finished.connect(self._on_phash_done)
         self._phash_worker.error.connect(lambda msg: (
             InfoBar.error("分析出错", msg[:200], duration=5000, parent=self),
+            _close_warning(self),
             self._dash.folder_btn.setVisible(True),
             self._dash.folder_btn.setEnabled(True),
             self._dash.cancel_btn.setVisible(False),
@@ -2013,6 +2036,11 @@ class MainWindow(MSFluentWindow):
         total = self._scanning_total
         single = sum(1 for g in groups if len(g) < 2)
         valid = [g for g in groups if len(g) >= 2]
+        if hasattr(self, '_scan_warning'):
+            try: self._scan_warning.close()
+            except RuntimeError: pass
+            try: del self._scan_warning
+            except AttributeError: pass
         InfoBar.info("扫描完成", f"共 {total} 张 → {len(valid)} 组比对" +
                      (f", {single} 张无相似对象已跳过" if single else ""),
                      duration=4000, parent=self)
@@ -2033,8 +2061,8 @@ class MainWindow(MSFluentWindow):
         # 单 Worker 处理全部文件
         self._group_map = file_to_group
         self._valid_groups = valid
-        if len(all_files) > 100:
-            InfoBar.warning("提示", "处理大量照片中，不建议操作界面", duration=0, parent=self)
+        if len(all_files) > 30:
+            self._scan_warning = InfoBar.warning("提示", "处理大量照片中，不建议操作界面", duration=-1, parent=self)
         self._dash.scanning_lbl.setText(f"处理中: 0/{len(all_files)}")
         self._dash.set_processing(True)
         crop = self._dash.crop_size
@@ -2049,6 +2077,7 @@ class MainWindow(MSFluentWindow):
         self._scan_worker.finished.connect(self._on_scan_worker_done)
         self._scan_worker.error.connect(lambda msg: (
             InfoBar.error("处理出错", msg[:200], duration=5000, parent=self),
+            _close_warning(self),
             self._dash.set_processing(False),
             self._dash.folder_btn.setEnabled(True),
             self._dash.scanning_lbl.setVisible(False)))
@@ -2058,6 +2087,7 @@ class MainWindow(MSFluentWindow):
         """单 Worker 完成，按原分组拆分并创建批次（延迟逐帧创建）"""
         self._dash.set_processing(False)
         self._dash.folder_btn.setEnabled(True)
+        _close_warning(self)
 
         # 按文件→组映射拆分结果
         grouped = {}
@@ -2069,8 +2099,11 @@ class MainWindow(MSFluentWindow):
         self._grouped_results = grouped
         self._batch_queue = list(enumerate(self._valid_groups))
         self._first_bid = None
-        self._dash.scanning_lbl.setText(f"正在创建导航: 0/{len(self._valid_groups)}")
+        n_groups = len(self._valid_groups)
+        self._dash.scanning_lbl.setText(f"正在创建导航: 0/{n_groups}")
         self._dash.scanning_lbl.setVisible(True)
+        if n_groups > 5:
+            self._scan_warning = InfoBar.warning("提示", f"正在创建 {n_groups} 组导航，不建议操作界面", duration=-1, parent=self)
         QTimer.singleShot(0, self._create_next_batch)
 
     def _create_next_batch(self):
@@ -2078,6 +2111,7 @@ class MainWindow(MSFluentWindow):
         if not self._batch_queue:
             self._dash.scanning_lbl.setVisible(False)
             self.all_batches_page.refresh()
+            _close_warning(self)
             if self._jump_card.switchButton.isChecked() and self._first_bid:
                 self._on_batch_selected(self._first_bid)
             return
@@ -2114,6 +2148,11 @@ class MainWindow(MSFluentWindow):
             self._dash.folder_btn.setEnabled(True)
             self._dash.cancel_btn.setVisible(False)
             self._dash.select_btn.setVisible(True)
+            if hasattr(self, '_scan_warning'):
+                try: self._scan_warning.close()
+                except RuntimeError: pass
+                try: del self._scan_warning
+                except AttributeError: pass
             InfoBar.info("已取消", "已取消扫描", duration=2000, parent=self)
             return
         # 取消单 Worker 处理阶段（扫描后的批处理）
@@ -2124,6 +2163,11 @@ class MainWindow(MSFluentWindow):
             self._dash.folder_btn.setVisible(True)
             self._dash.folder_btn.setEnabled(True)
             self._dash.scanning_lbl.setVisible(False)
+            if hasattr(self, '_scan_warning'):
+                try: self._scan_warning.close()
+                except RuntimeError: pass
+                try: del self._scan_warning
+                except AttributeError: pass
             InfoBar.info("已取消", "已取消处理", duration=2000, parent=self)
             return
         # 取消单批次处理阶段
@@ -2381,6 +2425,8 @@ class MainWindow(MSFluentWindow):
             b = self._bm.get(bid)
             if not b:
                 continue
+            if not b.results:
+                load_batch_results(b)
             for f in b.files:
                 if f not in seen_files:
                     all_files.append(f)
@@ -2789,6 +2835,17 @@ if os.path.exists(_old_batches) and not os.path.exists(os.path.join(_batches_dir
 
 
 
+def _close_warning(win):
+    try:
+        if hasattr(win, "_scan_warning"):
+            win._scan_warning.close()
+    except RuntimeError:
+        pass
+    try:
+        del win._scan_warning
+    except AttributeError:
+        pass
+
 def save_batches(bm):
     """写入索引 + 各批次的独立结果文件"""
     bdir = _batches_dir()
@@ -2820,6 +2877,7 @@ def save_batches(bm):
         except Exception:
             pass
         thumb_b64 = results_data[0].get('thumb', '') if results_data else ''
+        champion = results_data[0].get('name', '') if results_data else ''
         index.append({
             'id': b.id, 'name': b.name, 'files': b.files,
             'crop_size': b.crop_size,
@@ -2827,6 +2885,7 @@ def save_batches(bm):
             'status': b.status, 'timestamp': b.timestamp,
             'error_msg': b.error_msg, 'kept': b.kept,
             'thumb': thumb_b64,
+            'champion': champion,
         })
     # 清理已被移除批次的旧文件
     try:
