@@ -606,29 +606,15 @@ class BatchManager:
         info.error_msg = data.get('error_msg', '')
         info.kept = data.get('kept', False)
         info.manual_center = tuple(data['manual_center']) if data.get('manual_center') else None
-        # 恢复结果（含 base64 缩略图）
-        for r in data.get('results', []):
-            region = None
-            thumb_b64 = r.get('thumb', '')
-            if thumb_b64:
-                region = base64_to_region(thumb_b64)
-            entry = {
-                'path': r['path'], 'name': r['name'],
-                'focus_point': tuple(r['focus_point']) if r.get('focus_point') else (0, 0),
-                'sharpness': r.get('sharpness', 0),
-                'crop_size': r.get('crop_size', 600),
-                'region': region, 'exif_success': r.get('exif_success', False),
-                'exif_info': r.get('exif_info', {}),
-            }
-            ft = r.get('full_thumb')
-            if ft:
-                entry['full_thumb'] = ft
-            info.results.append(entry)
-        # 用冠军缩略图生成批次缩略图
-        if info.results and info.results[0].get('region') is not None:
-            info.thumbnail = region_to_pixmap(info.results[0]['region'], 100)
-        # 同步到 picker，确保 keep_sharpest_only 能找到结果
-        info.picker.results = info.results
+        # 从索引恢复缩略图（结果按需加载）
+        thumb_b64 = data.get('thumb', '')
+        if thumb_b64:
+            region = base64_to_region(thumb_b64)
+            if region is not None:
+                info.thumbnail = region_to_pixmap(region, 100)
+        # 结果留空，点进排名页时按需加载
+        info.results = []
+        info.picker.results = []
         self.batches[bid] = info
         self.order.append(bid)
         return info
@@ -1050,7 +1036,7 @@ class RankingPage(QFrame):
     fileRemoved = pyqtSignal(str)
     _user_cols = 0  # 0=auto, >0=用户手动设置的全局列数
     _wheel_accum = 0  # 滚轮累积量，用于平滑步进
-    _use_full_thumb = False  # 排名缩略图是否显示原图而非裁切区域
+    _thumb_mode = 0  # 0=裁切, 1=原图, 2=原图+裁切（全部历史原图，排名裁切）
     _show_exif = False  # 是否显示 EXIF 拍摄参数
 
     def __init__(self, parent=None):
@@ -1140,6 +1126,12 @@ class RankingPage(QFrame):
     def showEvent(self, event):
         super().showEvent(event)
         self.exif_btn.setChecked(RankingPage._show_exif)
+        # 按需加载该批次的完整结果
+        if not self.results and self.batch and self.batch.status == "done":
+            load_batch_results(self.batch)
+            self.set_results(self.batch.results)
+            self._last_exif_state = RankingPage._show_exif
+            return
         if self.results:
             new_cols = self._auto_cols()
             old_showing = getattr(self, '_last_exif_state', None)
@@ -1177,7 +1169,7 @@ class RankingPage(QFrame):
         self._thumb_px = max(140, (bw - (cols - 1) * 12) // cols - 36)
         r0 = self.results[0]; self.top_lbl.setText(f"排名 · {n} 张 · 冠军: {r0['name']}")
         for idx, r in enumerate(self.results):
-            card = RankingCard(idx, r, self._thumb_px, self.results, use_full_thumb=RankingPage._use_full_thumb)
+            card = RankingCard(idx, r, self._thumb_px, self.results, use_full_thumb=RankingPage._thumb_mode == 1)
             card.clicked.connect(self._on_preview); card.orderChanged.connect(self._build_grid)
             self._cards.append(card); self.grid_layout.addWidget(card, idx // cols, idx % cols)
 
@@ -1419,10 +1411,24 @@ class AllBatchesPage(QFrame):
         thumb = QLabel(); thumb.setFixedSize(size, size); thumb.setScaledContents(True)
         thumb.setAlignment(Qt.AlignCenter)
         # 原图缩略图模式：用冠军照片的原图缩略图
-        if RankingPage._use_full_thumb and batch.results and batch.status == "done":
-            path = batch.results[0].get('path', '')
+        mode = RankingPage._thumb_mode
+        if mode >= 1 and batch.status == "done":
+            # 原图模式：获取首张照片路径
+            path = None
+            if batch.results:
+                path = batch.results[0].get('path', '')
+            else:
+                # 从批次文件懒加载首张路径
+                try:
+                    bfile = os.path.join(_batches_dir(), f"b_{batch.id}.json")
+                    with open(bfile, 'r', encoding='utf-8') as f:
+                        bdata = json.load(f)
+                    if bdata.get('results'):
+                        path = bdata['results'][0].get('path', '')
+                except Exception:
+                    pass
             if path and os.path.exists(path):
-                arr = _load_thumb_fast(path, size, batch.results[0])
+                arr = _load_thumb_fast(path, size, batch.results[0] if batch.results else None)
                 if arr is not None and arr.size > 0:
                     h, w, c = arr.shape
                     pix = QPixmap.fromImage(QImage(arr.data, w, h, w * 3, QImage.Format_RGB888).copy())
@@ -1686,12 +1692,12 @@ class MainWindow(MSFluentWindow):
         # ── 分组 ──
         grouping_group = SettingCardGroup("分组", settings_inner)
         self._phash_threshold_card = RangeSettingCard(
-            RangeConfigItem("Grouping", "PhashThreshold", 10, RangeValidator(1, 30)),
+            RangeConfigItem("Grouping", "PhashThreshold", 20, RangeValidator(1, 30)),
             FI.SEARCH, "pHash 相似度阈值",
             "自动扫描相似照片时的依据，值越小越严格（1=近乎相同, 30=很宽松）",
             settings_inner)
         grouping_group.addSettingCard(self._phash_threshold_card)
-        thumb_opts = ["裁切区域（默认）", "原图缩略图"]
+        thumb_opts = ["裁切区域（默认）", "原图缩略图", "原图+裁切"]
         self._thumb_full_card = ComboBoxSettingCard(
             OptionsConfigItem("Display", "ThumbMode", "裁切区域（默认）", OptionsValidator(thumb_opts)),
             FI.PHOTO, "缩略图模式",
@@ -1829,7 +1835,7 @@ class MainWindow(MSFluentWindow):
             ]),
             ("自动扫描", [
                 "选择文件夹后，程序先按拍摄时间排序，再按 pHash 感知哈希链式分组。",
-                "pHash 相似度阈值可在设置中调整（默认 10，越小越严格）。",
+                "pHash 相似度阈值可在设置中调整（默认 20，越小越严格）。",
                 "扫描子文件夹 —— 设置中可开启/关闭递归遍历。",
             ]),
             ("设置说明", [
@@ -1971,7 +1977,7 @@ class MainWindow(MSFluentWindow):
         self._dash.scanning_lbl.setVisible(True)
         QApplication.processEvents()
         if total > 200:
-            InfoBar.warning("提示", f"共 {total} 张, pHash 分组可能需要一段时间", duration=4000, parent=self)
+            InfoBar.warning("提示", f"共 {total} 张, 可能需要一段时间", duration=4000, parent=self)
             QApplication.processEvents()
 
                 # 获取 ExifTool 路径，传入 PhashWorker 在后台线程读取时间+排序
@@ -1986,6 +1992,8 @@ class MainWindow(MSFluentWindow):
         self._dash.cancel_btn.setVisible(True)
         self._dash.cancel_btn.setEnabled(True)
         self._dash.cancel_btn.setText("取消扫描")
+        if total > 100:
+            InfoBar.warning("提示", f"共 {total} 张照片，处理期间不建议操作界面", duration=0, parent=self)
         self._dash.scanning_lbl.setText(f"处理 {total} 张...")
         self._phash_worker = PhashWorker(all_files, threshold, batch_size=50, et_path=et_path)
         self._phash_worker.progress.connect(lambda c, t: self._dash.scanning_lbl.setText(
@@ -2025,6 +2033,8 @@ class MainWindow(MSFluentWindow):
         # 单 Worker 处理全部文件
         self._group_map = file_to_group
         self._valid_groups = valid
+        if len(all_files) > 100:
+            InfoBar.warning("提示", "处理大量照片中，不建议操作界面", duration=0, parent=self)
         self._dash.scanning_lbl.setText(f"处理中: 0/{len(all_files)}")
         self._dash.set_processing(True)
         crop = self._dash.crop_size
@@ -2415,6 +2425,8 @@ class MainWindow(MSFluentWindow):
         total = 0
         for b in self._bm.all_batches():
             if b.status == 'done':
+                if not b.results:
+                    load_batch_results(b)
                 n, _ = b.picker.keep_sharpest_only(output_mode=mode, custom_path=path)
                 total += n
         if total:
@@ -2706,27 +2718,21 @@ def _app_dir():
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.abspath(__file__))
 
+
 def _data_dir():
     """data/ 子目录，用于持久化文件"""
     d = os.path.join(_app_dir(), "data")
     os.makedirs(d, exist_ok=True)
     return d
 
-def _migrate_old_file(name):
-    """将旧版根目录的 JSON 迁移到 data/"""
-    old = os.path.join(_app_dir(), name)
-    new = os.path.join(_data_dir(), name)
-    if os.path.exists(old) and not os.path.exists(new):
-        try:
-            shutil.move(old, new)
-        except Exception:
-            pass
-
-_migrate_old_file("settings.json")
-_migrate_old_file("batches.json")
+def _batches_dir():
+    """data/batches/ 目录，用于按批持久化"""
+    d = os.path.join(_data_dir(), "batches")
+    os.makedirs(d, exist_ok=True)
+    return d
 
 SETTINGS_FILE = os.path.join(_data_dir(), "settings.json")
-BATCHES_FILE = os.path.join(_data_dir(), "batches.json")
+BATCHES_FILE = os.path.join(_data_dir(), "batches.json")  # 保留兼容，但不再使用
 
 def load_settings():
     try:
@@ -2744,12 +2750,51 @@ def save_settings(data):
     except Exception:
         pass
 
+
+# 迁移旧 batches.json → 新格式
+_old_batches = os.path.join(_data_dir(), "batches.json")
+if os.path.exists(_old_batches) and not os.path.exists(os.path.join(_batches_dir(), "index.json")):
+    try:
+        with open(_old_batches, 'r', encoding='utf-8') as f:
+            _old_data = json.load(f)
+        if _old_data:
+            # 构建临时 BatchManager 来复用 save_batches
+            class _TmpBM:
+                def all_batches(self):
+                    return []
+            _fake = _TmpBM()
+            # 直接手动写
+            _idx = []
+            for _b in _old_data:
+                _bfile = os.path.join(_batches_dir(), f"b_{_b['id']}.json")
+                _results = _b.get('results', [])
+                try:
+                    with open(_bfile, 'w', encoding='utf-8') as _f:
+                        json.dump({'id': _b['id'], 'results': _results}, _f, ensure_ascii=False)
+                except Exception:
+                    pass
+                _idx.append({
+                    'id': _b['id'], 'name': _b['name'], 'files': _b['files'],
+                    'crop_size': _b.get('crop_size', 600),
+                    'manual_center': _b.get('manual_center'),
+                    'status': _b.get('status', 'done'), 'timestamp': _b.get('timestamp', 0),
+                    'error_msg': _b.get('error_msg', ''), 'kept': _b.get('kept', False),
+                    'thumb': (_results[0].get('thumb', '') if _results else ''),
+                })
+            with open(os.path.join(_batches_dir(), "index.json"), 'w', encoding='utf-8') as _f:
+                json.dump(_idx, _f, ensure_ascii=False, indent=2)
+        os.remove(_old_batches)
+    except Exception:
+        pass
+
+
+
 def save_batches(bm):
-    data = []
-    batches = bm.all_batches()
-    # 最多保留最近 30 个批次, 防止 JSON 无限膨胀
-    for b in batches[-30:]:
-        results = []
+    """写入索引 + 各批次的独立结果文件"""
+    bdir = _batches_dir()
+    index = []
+    for b in bm.all_batches():
+        results_data = []
         for r in b.results:
             entry = {
                 'path': r['path'], 'name': r['name'],
@@ -2768,44 +2813,89 @@ def save_batches(bm):
             ft = r.get('full_thumb')
             if ft:
                 entry['full_thumb'] = ft
-            results.append(entry)
-        data.append({
+            results_data.append(entry)
+        try:
+            with open(os.path.join(bdir, f"b_{b.id}.json"), 'w', encoding='utf-8') as f:
+                json.dump({'id': b.id, 'results': results_data}, f, ensure_ascii=False)
+        except Exception:
+            pass
+        thumb_b64 = results_data[0].get('thumb', '') if results_data else ''
+        index.append({
             'id': b.id, 'name': b.name, 'files': b.files,
             'crop_size': b.crop_size,
             'manual_center': list(b.manual_center) if b.manual_center else None,
             'status': b.status, 'timestamp': b.timestamp,
-            'error_msg': b.error_msg, 'kept': b.kept, 'results': results,
+            'error_msg': b.error_msg, 'kept': b.kept,
+            'thumb': thumb_b64,
         })
+    # 清理已被移除批次的旧文件
     try:
-        with open(BATCHES_FILE, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        active = {f"b_{b.id}.json" for b in bm.all_batches()}
+        for fname in os.listdir(bdir):
+            if fname.startswith("b_") and fname not in active:
+                os.remove(os.path.join(bdir, fname))
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(bdir, "index.json"), 'w', encoding='utf-8') as f:
+            json.dump(index, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
 
 def load_batches():
+    """读取索引，不含结果数据"""
+    index_path = os.path.join(_batches_dir(), "index.json")
     try:
-        if os.path.exists(BATCHES_FILE):
-            with open(BATCHES_FILE, 'r', encoding='utf-8') as f:
+        if os.path.exists(index_path):
+            with open(index_path, 'r', encoding='utf-8') as f:
                 return json.load(f)
     except Exception:
         pass
     return []
 
+def load_batch_results(info):
+    """从独立结果文件加载批次完整结果（按需调用）"""
+    bfile = os.path.join(_batches_dir(), f"b_{info.id}.json")
+    try:
+        with open(bfile, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except Exception:
+        return info.results
+    results = []
+    for r in data.get('results', []):
+        region = base64_to_region(r.get('thumb', '')) if r.get('thumb') else None
+        entry = {
+            'path': r['path'], 'name': r['name'],
+            'focus_point': tuple(r['focus_point']) if r.get('focus_point') else (0, 0),
+            'sharpness': r.get('sharpness', 0),
+            'crop_size': r.get('crop_size', 600),
+            'region': region, 'exif_success': r.get('exif_success', False),
+            'exif_info': r.get('exif_info', {}),
+        }
+        ft = r.get('full_thumb')
+        if ft:
+            entry['full_thumb'] = ft
+        results.append(entry)
+    info.results = results
+    info.picker.results = results
+    if results and results[0].get('region') is not None:
+        info.thumbnail = region_to_pixmap(results[0]['region'], 100)
+    return results
 
-def _reload_thumbs(win, checked):
-    """切换缩略图模式时重新加载所有排名页面的缩略图"""
-    RankingPage._use_full_thumb = checked
+
+def _reload_thumbs(win, mode):
+    """切换缩略图模式时重新加载所有页面（mode: 0=裁切, 1=原图, 2=原图+裁切）"""
+    RankingPage._thumb_mode = mode
+    labels = {0: "裁切区域", 1: "原图缩略图", 2: "原图+裁切"}
     n = sum(1 for _, r in win._batch_pages.values() if r.results)
-    if n == 0:
-        return
-    from PyQt5.QtWidgets import QApplication
-    InfoBar.info("提示", f"正在加载 {n} 组原图缩略图..." if checked else "正在切换回裁切缩略图...",
-                 duration=3000, parent=win)
-    QApplication.processEvents()
-    for bid, (page, ranking) in win._batch_pages.items():
-        if ranking.results:
-            ranking._build_grid()
+    if n > 0:
+        from PyQt5.QtWidgets import QApplication
+        InfoBar.info("缩略图模式", f"已切换至「{labels.get(mode, '')}」", duration=2000, parent=win)
         QApplication.processEvents()
+        for bid, (page, ranking) in win._batch_pages.items():
+            if ranking.results:
+                ranking._build_grid()
+            QApplication.processEvents()
     win.all_batches_page.refresh()
 
 def main():
@@ -2939,16 +3029,13 @@ def main():
                 continue  # 保留 24 小时: 跳过过期批次
             info = window._bm.restore_batch(bd)
             window._add_batch_nav(info.id, info.name)
-            if info.status == 'done' and info.results:
-                _, ranking = window._batch_pages[info.id]
-                ranking.set_results(info.results)
 
     # ── 原图缩略图模式 ──
-    thumb_idx = 1 if settings.get('thumb_full', False) else 0
-    RankingPage._use_full_thumb = (thumb_idx == 1)
+    thumb_idx = settings.get('thumb_full', 0)
+    RankingPage._thumb_mode = thumb_idx
     window._thumb_full_card.comboBox.setCurrentIndex(thumb_idx)
     window._thumb_full_card.comboBox.currentIndexChanged.connect(
-        lambda idx: _reload_thumbs(window, idx == 1))
+        lambda idx: _reload_thumbs(window, idx))
     recursive_saved = settings.get('recursive', True)
     window._recursive_card.switchButton.setChecked(recursive_saved)
 
@@ -2959,8 +3046,10 @@ def main():
             for bid in list(window._bm.order):
                 window._bm.remove(bid)
             try:
-                if os.path.exists(BATCHES_FILE):
-                    os.remove(BATCHES_FILE)
+                bdir = _batches_dir()
+                if os.path.exists(bdir):
+                    import shutil
+                    shutil.rmtree(bdir)
             except Exception:
                 pass
         else:
@@ -2980,7 +3069,7 @@ def main():
             'cleanup': ci,
             'notify': window._notify_card.switchButton.isChecked(),
             'phash_threshold': window._phash_threshold_card.slider.value(),
-            'thumb_full': window._thumb_full_card.comboBox.currentIndex() == 1,
+            'thumb_full': window._thumb_full_card.comboBox.currentIndex(),
             'recursive': window._recursive_card.switchButton.isChecked(),
         }
         save_settings(s)
