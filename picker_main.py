@@ -203,6 +203,30 @@ class MainWindow(MSFluentWindow):
         processing_group.addSettingCard(self._no_exif_card)
         sl.addWidget(processing_group)
 
+        # ── 降噪 ──
+        denoise_group = SettingCardGroup("降噪", settings_inner)
+        self._iso_denoise_card = SwitchSettingCard(
+            FI.SETTING, "ISO自动降噪（总开关）",
+            "关闭时所有降噪关闭；开启后仅 ISO 超过阈值时降噪",
+            ConfigItem("Denoise", "ISOAuto", False), settings_inner)
+        denoise_group.addSettingCard(self._iso_denoise_card)
+        self._denoise_card = ComboBoxSettingCard(
+            OptionsConfigItem("Denoise", "Mode", "无", OptionsValidator(["无", "双边滤波", "导向滤波", "小波+导向"])),
+            FI.EDIT, "降噪滤波", "选择降噪算法类型（仅 ISO 自动降噪开启且超过阈值时生效）",
+            ["无", "双边滤波", "导向滤波", "小波+导向"], settings_inner)
+        denoise_group.addSettingCard(self._denoise_card)
+        self._denoise_strength_card = RangeSettingCard(
+            RangeConfigItem("Denoise", "Strength", 30, RangeValidator(0, 100)),
+            FI.ZOOM, "降噪程度", "ISO 超过阈值时使用的降噪强度", settings_inner)
+        self._denoise_strength_card.slider.valueChanged.connect(
+            lambda v: self._denoise_strength_card.contentLabel.setText(f"{v}"))
+        denoise_group.addSettingCard(self._denoise_strength_card)
+        self._iso_threshold_card = RangeSettingCard(
+            RangeConfigItem("Denoise", "ISOThreshold", 800, RangeValidator(100, 8000)),
+            FI.SEARCH, "ISO阈值", "ISO 超过此值时触发降噪，低于此值不降噪", settings_inner)
+        denoise_group.addSettingCard(self._iso_threshold_card)
+        sl.addWidget(denoise_group)
+
         # ── 分组 ──
         grouping_group = SettingCardGroup("分组", settings_inner)
         self._phash_threshold_card = RangeSettingCard(
@@ -421,10 +445,12 @@ class MainWindow(MSFluentWindow):
             ranking.show_processing()
         self._current_batch_id = bid
         self._dash.set_processing(True)
+        _batch_start_t = time.time()
 
         def on_progress(c, t, f): self._dash.set_progress(c, t, f)
         def on_done(bid, results):
             self._dash.set_processing(False)
+            print(f"[计时] 批次 {name} 处理完成: {time.time() - _batch_start_t:.2f} 秒")
             b = self._bm.get(bid); self._update_batch_nav_name(bid, b.name, "done")
             if bid in self._batch_pages:
                 _, ranking = self._batch_pages[bid]; ranking.set_results(results)
@@ -451,7 +477,13 @@ class MainWindow(MSFluentWindow):
         else:
             detect_mode = 0 if self._detect_card.comboBox.currentIndex() == 1 else 1
         use_exif = not self._no_exif_card.switchButton.isChecked()
-        batch.start(on_progress, on_done, on_error, max_workers=mw, use_exif=use_exif, detect_mode=detect_mode)
+        dnm = self._denoise_card.comboBox.currentIndex()
+        dns = self._denoise_strength_card.slider.value()
+        iso_a = self._iso_denoise_card.switchButton.isChecked()
+        iso_t = self._iso_threshold_card.slider.value()
+        batch.start(on_progress, on_done, on_error, max_workers=mw, use_exif=use_exif, detect_mode=detect_mode,
+                    denoise_mode=dnm, denoise_strength=dns,
+                    iso_auto=iso_a, iso_threshold=iso_t)
 
     def _on_manual_for_exif_fail(self, bid, failed_results):
         if not failed_results: return
@@ -572,8 +604,14 @@ class MainWindow(MSFluentWindow):
         mw = int(self._workers_card.comboBox.currentText())
         detect_mode = 0 if self._detect_card.comboBox.currentIndex() == 1 else 1
         use_exif = not self._no_exif_card.switchButton.isChecked()
+        dnm = self._denoise_card.comboBox.currentIndex()
+        dns = self._denoise_strength_card.slider.value()
+        iso_a = self._iso_denoise_card.switchButton.isChecked()
+        iso_t = self._iso_threshold_card.slider.value()
         self._scan_worker = ProcessWorker(picker, all_files, crop, cancel_flag,
-                                           max_workers=mw, detect_mode=detect_mode, use_exif=use_exif)
+                                           max_workers=mw, detect_mode=detect_mode, use_exif=use_exif,
+                                           denoise_mode=dnm, denoise_strength=dns,
+                    iso_auto=iso_a, iso_threshold=iso_t)
         self._scan_worker.progress.connect(lambda c, t, f: self._dash.set_progress(c, t, f))
         self._scan_worker.progress.connect(lambda c, t, f: self._dash.scanning_lbl.setText(
             f"处理中: {c}/{t}"))
@@ -585,10 +623,12 @@ class MainWindow(MSFluentWindow):
             self._dash.folder_btn.setEnabled(True),
             self._dash.scanning_lbl.setVisible(False)))
         self._scan_worker.start()
+        self._folder_start_t = time.time()
 
     def _on_scan_worker_done(self, results):
         """单 Worker 完成，按原分组拆分并创建批次（延迟逐帧创建）"""
         self._dash.set_processing(False)
+        print(f"[计时] 文件夹扫描处理完成: {time.time() - getattr(self, '_folder_start_t', time.time()):.2f} 秒")
         self._dash.folder_btn.setEnabled(True)
         _close_warning(self)
 
@@ -771,7 +811,19 @@ class MainWindow(MSFluentWindow):
             self.all_batches_page.refresh()
 
         mw = int(self._workers_card.comboBox.currentText())
-        b.start(on_progress, on_done, on_error, max_workers=mw)
+        dnm = self._denoise_card.comboBox.currentIndex()
+        dns = self._denoise_strength_card.slider.value()
+        iso_a = self._iso_denoise_card.switchButton.isChecked()
+        iso_t = self._iso_threshold_card.slider.value()
+        _re_t = time.time()
+        # Patch on_done to add timing
+        _orig_done = on_done
+        def _timed_done(bid, results):
+            print(f"[计时] 重新批处理完成: {time.time() - _re_t:.2f} 秒")
+            _orig_done(bid, results)
+        b.start(on_progress, _timed_done, on_error, max_workers=mw,
+                denoise_mode=dnm, denoise_strength=dns,
+                iso_auto=iso_a, iso_threshold=iso_t)
 
     def _output_config(self):
         """读取当前输出模式配置"""
@@ -806,8 +858,14 @@ class MainWindow(MSFluentWindow):
         cx, cy, _ = dlg.result()
         b.manual_center = (cx, cy)  # 标记批次为手动框选模式
         picker = RawSharpnessPicker()
+        dnm = self._denoise_card.comboBox.currentIndex()
+        dns = self._denoise_strength_card.slider.value()
+        iso_a = self._iso_denoise_card.switchButton.isChecked()
+        iso_t = self._iso_threshold_card.slider.value()
         new = picker.process_files([path], manual_center=(cx, cy), crop_size=b.crop_size,
-                                    max_workers=1, use_exif=False)
+                                    max_workers=1, use_exif=False,
+                                    denoise_mode=dnm, denoise_strength=dns,
+                    iso_auto=iso_a, iso_threshold=iso_t)
         if not new:
             return
         nr = new[0]
@@ -856,10 +914,16 @@ class MainWindow(MSFluentWindow):
         picker = RawSharpnessPicker()
         detect_mode = 0 if self._detect_card.comboBox.currentIndex() == 1 else 1
         use_exif = not self._no_exif_card.switchButton.isChecked()
+        dnm = self._denoise_card.comboBox.currentIndex()
+        dns = self._denoise_strength_card.slider.value()
+        iso_a = self._iso_denoise_card.switchButton.isChecked()
+        iso_t = self._iso_threshold_card.slider.value()
         new_results = picker.process_files(new_files, crop_size=b.crop_size,
                                             manual_center=b.manual_center,
                                             max_workers=int(self._workers_card.comboBox.currentText()),
-                                            detect_mode=detect_mode, use_exif=use_exif)
+                                            detect_mode=detect_mode, use_exif=use_exif,
+                                            denoise_mode=dnm, denoise_strength=dns,
+                    iso_auto=iso_a, iso_threshold=iso_t)
         all_results = old_results + new_results
         all_results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
         b.results = all_results; b.picker.results = all_results
@@ -894,10 +958,16 @@ class MainWindow(MSFluentWindow):
         picker = RawSharpnessPicker()
         detect_mode = 0 if self._detect_card.comboBox.currentIndex() == 1 else 1
         use_exif = not self._no_exif_card.switchButton.isChecked()
+        dnm = self._denoise_card.comboBox.currentIndex()
+        dns = self._denoise_strength_card.slider.value()
+        iso_a = self._iso_denoise_card.switchButton.isChecked()
+        iso_t = self._iso_threshold_card.slider.value()
         new_results = picker.process_files(new_files, crop_size=b.crop_size,
                                             manual_center=b.manual_center,
                                             max_workers=int(self._workers_card.comboBox.currentText()),
-                                            detect_mode=detect_mode, use_exif=use_exif)
+                                            detect_mode=detect_mode, use_exif=use_exif,
+                                            denoise_mode=dnm, denoise_strength=dns,
+                    iso_auto=iso_a, iso_threshold=iso_t)
         all_results = old_results + new_results
         all_results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
         b.results = all_results; b.picker.results = all_results
@@ -1205,6 +1275,13 @@ def main():
     window._detect_card.comboBox.setCurrentIndex(detect_mode)
     force_no_exif = settings.get('force_no_exif', False)
     window._no_exif_card.switchButton.setChecked(force_no_exif)
+    denoise_mode = settings.get('denoise_mode', 0)
+    window._denoise_card.comboBox.setCurrentIndex(denoise_mode)
+    denoise_strength = settings.get('denoise_strength', 30)
+    window._denoise_strength_card.slider.setValue(denoise_strength)
+    window._denoise_strength_card.contentLabel.setText(str(denoise_strength))
+    window._iso_denoise_card.switchButton.setChecked(settings.get('iso_auto', False))
+    window._iso_threshold_card.slider.setValue(settings.get('iso_threshold', 800))
     phash_threshold = settings.get('phash_threshold', 20)
     window._phash_threshold_card.slider.setValue(phash_threshold)
 
@@ -1274,6 +1351,10 @@ def main():
             'notify': window._notify_card.switchButton.isChecked(),
             'detect_mode': window._detect_card.comboBox.currentIndex(),
             'force_no_exif': window._no_exif_card.switchButton.isChecked(),
+            'denoise_mode': window._denoise_card.comboBox.currentIndex(),
+            'denoise_strength': window._denoise_strength_card.slider.value(),
+            'iso_auto': window._iso_denoise_card.switchButton.isChecked(),
+            'iso_threshold': window._iso_threshold_card.slider.value(),
             'phash_threshold': window._phash_threshold_card.slider.value(),
             'thumb_full': window._thumb_full_card.comboBox.currentIndex(),
             'recursive': window._recursive_card.switchButton.isChecked(),

@@ -19,7 +19,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['scipy', 'matplotlib', 'cv2', 'PIL.ImageFilter'],
+    excludes=['scipy', 'matplotlib'],
     noarchive=False,
     optimize=0,
 )

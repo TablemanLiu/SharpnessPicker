@@ -24,8 +24,6 @@ pyinstaller --onefile --windowed --name SharpnessPicker ^
   --collect-all rawpy ^
   --exclude-module scipy ^
   --exclude-module matplotlib ^
-  --exclude-module cv2 ^
-  --exclude-module PIL.ImageFilter ^
   --strip ^
   --add-data "icon;icon" ^
   --add-data "audio;audio" ^
@@ -44,10 +42,10 @@ pyinstaller --onefile --windowed --name SharpnessPicker ^
 | Python 运行时  | python313.dll, 标准库 (base_library.zip)                               |
 | PyQt5          | Qt5Core, Qt5Gui, Qt5Widgets, Qt5Multimedia, Qt5Network, Qt5Svg, Qt5Xml |
 | qfluentwidgets | Fluent 主题资源、图标、组件                                            |
-| 图像处理       | numpy, pillow, rawpy (`_rawpy.pyd`, 各相机模板)                        |
+| 图像处理       | numpy, pillow, rawpy (`_rawpy.pyd`, 各相机模板), opencv-python-headless |
 | 资源文件       | `icon.png`, `audio/` 目录下的通知音效                                  |
 
-**打包时被排除的大型无关库**：scipy（15MB）、matplotlib（15MB）、opencv（20MB）— 本项目不需要它们。
+**打包时被排除的大型无关库**：scipy（15MB）、matplotlib（15MB）— 本项目不需要它们。
 
 ### ExifTool 处理方式
 
@@ -61,7 +59,7 @@ pyinstaller --onefile --windowed --name SharpnessPicker ^
 - `--add-data "audio;audio"` 打包自定义通知音效目录
 - `--add-data "exiftool-13.58_64;exiftool-13.58_64"` 打包 ExifTool 完整文件夹
 - `--strip` 去除调试符号可缩小体积 ~5%
-- `--exclude-module scipy matplotlib cv2` 排除无关大型库可减体积 ~50%
+- `--exclude-module scipy matplotlib` 排除无关大型库可减体积 ~50%
 
 ## 项目概述
 

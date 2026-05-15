@@ -11,6 +11,7 @@ except ImportError:
 
 from PyQt5.QtGui import QPixmap, QImage
 from PyQt5.QtCore import Qt
+import cv2
 def load_image_rgb(image_path):
     """加载任意图片为 RGB numpy 数组, RAW 用 rawpy, 常规用 PIL"""
     ext = Path(image_path).suffix.lower()
@@ -466,26 +467,120 @@ class RawSharpnessPicker:
 
     def calculate_sharpness(self, image_region):
         if image_region is None: return 0
-        f = image_region.astype(np.float64)
-        gray = 0.2989 * f[:, :, 0] + 0.5870 * f[:, :, 1] + 0.1140 * f[:, :, 2]
-        lap = np.zeros_like(gray)
-        lap[1:-1, 1:-1] = (gray[:-2, 1:-1] + gray[2:, 1:-1] +
-                            gray[1:-1, :-2] + gray[1:-1, 2:] - 4 * gray[1:-1, 1:-1])
+        gray = cv2.cvtColor(image_region, cv2.COLOR_RGB2GRAY).astype(np.float64)
+        lap = cv2.Laplacian(gray, cv2.CV_64F, ksize=3)
         lap_abs = np.abs(lap[1:-1, 1:-1])
         threshold = lap_abs.mean() + lap_abs.std()
         strong = lap_abs[lap_abs >= threshold]
         return float(strong.var()) if len(strong) >= 20 else 0.0
 
-    def _process_one(self, file_path, manual_center, crop_size, detect_mode=0, use_exif=True):
+    @staticmethod
+    def _wavelet_denoise(ch, threshold):
+        """单通道 2D Haar 小波软阈值降噪"""
+        h, w = ch.shape
+        if h < 2 or w < 2:
+            return ch
+        h2, w2 = h - h % 2, w - w % 2
+        ch = ch[:h2, :w2]
+        # 前向 Haar DWT
+        LL = (ch[0::2, 0::2] + ch[0::2, 1::2] + ch[1::2, 0::2] + ch[1::2, 1::2]) * 0.25
+        LH = (ch[0::2, 0::2] + ch[1::2, 0::2] - ch[0::2, 1::2] - ch[1::2, 1::2]) * 0.25
+        HL = (ch[0::2, 0::2] - ch[1::2, 0::2] + ch[0::2, 1::2] - ch[1::2, 1::2]) * 0.25
+        HH = (ch[0::2, 0::2] - ch[1::2, 0::2] - ch[0::2, 1::2] + ch[1::2, 1::2]) * 0.25
+        # 软阈值
+        LH = np.maximum(0, np.abs(LH) - threshold) * np.sign(LH)
+        HL = np.maximum(0, np.abs(HL) - threshold) * np.sign(HL)
+        HH = np.maximum(0, np.abs(HH) - threshold) * np.sign(HH)
+        # 逆 Haar DWT
+        recon = np.zeros_like(ch, dtype=np.float32)
+        recon[0::2, 0::2] = LL + LH + HL + HH
+        recon[0::2, 1::2] = LL - LH + HL - HH
+        recon[1::2, 0::2] = LL + LH - HL - HH
+        recon[1::2, 1::2] = LL - LH - HL + HH
+        return recon
+
+    def _denoise(self, region, mode, strength):
+        """对裁切区域降噪，mode: 0=无 1=双边 2=导向 3=小波+导向; strength: 0-100"""
+        if mode == 0 or strength <= 0:
+            return region
+        if mode == 1:
+            d = max(3, strength // 4 * 2 + 1)
+            sc = max(1, strength * 2)
+            ss = max(1, strength // 10)
+            return cv2.bilateralFilter(region, d, sc, ss)
+        elif mode == 2:
+            r = max(3, strength // 10 * 2 + 1)
+            eps = max(10, strength ** 2)
+            f = region.astype(np.float32)
+            gray = 0.2989 * f[:,:,0] + 0.5870 * f[:,:,1] + 0.1140 * f[:,:,2]
+            out = np.zeros_like(f)
+            for c in range(3):
+                mI = cv2.boxFilter(gray, -1, (r, r))
+                mp = cv2.boxFilter(f[:,:,c], -1, (r, r))
+                mIp = cv2.boxFilter(gray * f[:,:,c], -1, (r, r))
+                mII = cv2.boxFilter(gray * gray, -1, (r, r))
+                cov = mIp - mI * mp
+                var = mII - mI * mI
+                a = cov / (var + eps)
+                b = mp - a * mI
+                ma = cv2.boxFilter(a, -1, (r, r))
+                mb = cv2.boxFilter(b, -1, (r, r))
+                out[:,:,c] = ma * gray + mb
+            return np.clip(out, 0, 255).astype(np.uint8)
+        elif mode == 3:
+            # Haar 小波软阈值 → 导向滤波
+            threshold = max(1, strength * 0.8)
+            f = region.astype(np.float32)
+            out = np.zeros_like(f)
+            for c in range(3):
+                out[:,:,c] = self._wavelet_denoise(f[:,:,c], threshold)
+            # 导向滤波进一步平滑
+            r = max(3, strength // 15 * 2 + 1)
+            eps = max(10, strength * strength)
+            gray = 0.2989 * out[:,:,0] + 0.5870 * out[:,:,1] + 0.1140 * out[:,:,2]
+            result = np.zeros_like(out)
+            for c in range(3):
+                mI = cv2.boxFilter(gray, -1, (r, r))
+                mp = cv2.boxFilter(out[:,:,c], -1, (r, r))
+                mIp = cv2.boxFilter(gray * out[:,:,c], -1, (r, r))
+                mII = cv2.boxFilter(gray * gray, -1, (r, r))
+                cov = mIp - mI * mp
+                var = mII - mI * mI
+                a = cov / (var + eps)
+                b = mp - a * mI
+                ma = cv2.boxFilter(a, -1, (r, r))
+                mb = cv2.boxFilter(b, -1, (r, r))
+                result[:,:,c] = ma * gray + mb
+            return np.clip(result, 0, 255).astype(np.uint8)
+        return region
+
+    def _process_one(self, file_path, manual_center, crop_size, detect_mode=0, use_exif=True,
+                     denoise_mode=0, denoise_strength=5,
+                     iso_auto=False, iso_threshold=800):
         """detect_mode: 0=手动框选(弹框选对话框), 1=整图清晰度(全图方差兜底)"""
         try:
             et = self._run_exiftool(file_path) if use_exif else None
             focus_point = manual_center if manual_center else (self._exiftool_focus(file_path, et_data=et) if use_exif else None)
             exif_ok = (focus_point is not None)
 
+            # ISO 自动降噪：关则无降噪，开则仅超过阈值时以 denoise_strength 降噪
+            eff_mode = denoise_mode if (iso_auto and et) else 0
+            eff_strength = denoise_strength
+            if eff_mode > 0:
+                try:
+                    iso_val = et[0].get('ISO', '') if isinstance(et, list) and len(et) > 0 else ''
+                    if iso_val:
+                        iso = int(float(str(iso_val)))
+                        if iso <= iso_threshold:
+                            eff_mode = 0
+                except Exception:
+                    eff_mode = 0
+
             if exif_ok:
                 # EXIF 成功（或手动指定焦点）：裁切评分，不依赖 detect_mode
                 region = self.extract_focus_region(file_path, focus_point, size=crop_size)
+                if eff_mode > 0:
+                    region = self._denoise(region, eff_mode, eff_strength)
                 sharpness = self.calculate_sharpness(region)
             elif detect_mode == 1:
                 # 整图清晰度 + EXIF 失败（或强制不用 EXIF）：全图方差兜底
@@ -518,13 +613,17 @@ class RawSharpnessPicker:
                     'crop_size': crop_size, 'error': True}
 
     def process_files(self, file_paths, progress_callback=None, manual_center=None,
-                      cancel_flag=None, crop_size=600, max_workers=4, detect_mode=0, use_exif=True):
+                      cancel_flag=None, crop_size=600, max_workers=4, detect_mode=0, use_exif=True,
+                      denoise_mode=0, denoise_strength=5,
+                      iso_auto=False, iso_threshold=800):
         from concurrent.futures import ThreadPoolExecutor, as_completed
         self.results = []
         if not file_paths: return self.results
         n = len(file_paths); done = [0]
         with ThreadPoolExecutor(max_workers=max(min(max_workers, n), 1)) as ex:
-            futs = {ex.submit(self._process_one, p, manual_center, crop_size, detect_mode, use_exif): p for p in file_paths}
+            futs = {ex.submit(self._process_one, p, manual_center, crop_size, detect_mode, use_exif,
+                              denoise_mode, denoise_strength,
+                              iso_auto, iso_threshold): p for p in file_paths}
             for fut in as_completed(futs):
                 if cancel_flag and cancel_flag(): ex.shutdown(wait=False, cancel_futures=True); break
                 r = fut.result(); self.results.append(r); done[0] += 1
