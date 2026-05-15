@@ -1,4 +1,4 @@
-import sys, os, time, json, shutil, threading, base64, io
+import sys, os, time, json, shutil, threading, base64, io, ctypes
 os.environ['QWIDGETS_TIPS'] = '0'
 import numpy as np
 from pathlib import Path
@@ -12,6 +12,20 @@ except ImportError:
 from PyQt5.QtGui import QPixmap, QImage
 from PyQt5.QtCore import Qt
 import cv2
+from ctypes import wintypes
+
+class _SHFILEOPSTRUCTW(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("wFunc", wintypes.UINT),
+        ("pFrom", wintypes.LPCWSTR),
+        ("pTo", wintypes.LPCWSTR),
+        ("fFlags", wintypes.USHORT),
+        ("fAnyOperationsAborted", wintypes.BOOL),
+        ("hNameMappings", wintypes.LPVOID),
+        ("lpszProgressTitle", wintypes.LPCWSTR),
+    ]
+
 def load_image_rgb(image_path):
     """加载任意图片为 RGB numpy 数组, RAW 用 rawpy, 常规用 PIL"""
     ext = Path(image_path).suffix.lower()
@@ -94,8 +108,10 @@ def _load_thumb_fast(path, size, result=None):
     # resize 到请求尺寸
     if _CACHE_SIZE != size:
         arr = np.array(PILImage.fromarray(arr).resize((size, size), PILImage.Resampling.NEAREST))
-    if len(_thumb_cache) > 200:
-        _thumb_cache.clear()
+    if len(_thumb_cache) > 1000:
+        # 分段清理：删除最旧的 250 条，保留近期缓存的 750+ 条
+        for k in list(_thumb_cache.keys())[:250]:
+            del _thumb_cache[k]
     _thumb_cache[key] = arr
     return arr
 
@@ -116,26 +132,14 @@ def base64_to_region(b64):
 def restore_from_recycle_bin(file_path):
     """从回收站还原文件到原位置, 成功返回 True"""
     import ctypes
-    from ctypes import wintypes
 
-    class SHFILEOPSTRUCTW(ctypes.Structure):
-        _fields_ = [
-            ("hwnd", wintypes.HWND),
-            ("wFunc", wintypes.UINT),
-            ("pFrom", wintypes.LPCWSTR),
-            ("pTo", wintypes.LPCWSTR),
-            ("fFlags", wintypes.USHORT),
-            ("fAnyOperationsAborted", wintypes.BOOL),
-            ("hNameMappings", wintypes.LPVOID),
-            ("lpszProgressTitle", wintypes.LPCWSTR),
-        ]
     FO_RESTORE = 6
     FOF_ALLOWUNDO = 0x40
     FOF_NOCONFIRMATION = 0x10
     FOF_SILENT = 0x4
     FOF_NOERRORUI = 0x400
-    pFrom = file_path + ''
-    op = SHFILEOPSTRUCTW()
+    pFrom = file_path + '\0\0'
+    op = _SHFILEOPSTRUCTW()
     op.wFunc = FO_RESTORE
     op.pFrom = pFrom
     op.fFlags = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
@@ -147,19 +151,6 @@ def restore_from_recycle_bin(file_path):
 def move_to_recycle_bin(file_path):
     """将文件移动到 Windows 回收站, 成功返回 True"""
     import ctypes
-    from ctypes import wintypes
-
-    class SHFILEOPSTRUCTW(ctypes.Structure):
-        _fields_ = [
-            ("hwnd", wintypes.HWND),
-            ("wFunc", wintypes.UINT),
-            ("pFrom", wintypes.LPCWSTR),
-            ("pTo", wintypes.LPCWSTR),
-            ("fFlags", wintypes.USHORT),
-            ("fAnyOperationsAborted", wintypes.BOOL),
-            ("hNameMappings", wintypes.LPVOID),
-            ("lpszProgressTitle", wintypes.LPCWSTR),
-        ]
 
     FO_DELETE = 3
     FOF_ALLOWUNDO = 0x40
@@ -168,7 +159,7 @@ def move_to_recycle_bin(file_path):
     FOF_NOERRORUI = 0x400
 
     pFrom = file_path + '\0\0'
-    op = SHFILEOPSTRUCTW()
+    op = _SHFILEOPSTRUCTW()
     op.wFunc = FO_DELETE
     op.pFrom = pFrom
     op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
@@ -437,9 +428,115 @@ class RawSharpnessPicker:
             if k in d: result[k] = d[k]
         return result
 
+    _raw_monitor_started = False
+
+    @staticmethod
+    def _avail_memory_mb():
+        """查询当前可用物理内存 (MB)"""
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            mem = MEMORYSTATUSEX()
+            mem.dwLength = ctypes.sizeof(mem)
+            kernel32.GlobalMemoryStatusEx(ctypes.byref(mem))
+            return mem.ullAvailPhys // (1024 * 1024)
+        except Exception:
+            return 2048
+
+    class _DynamicSema:
+        """并发许可数可动态调整的信号量"""
+        def __init__(self, initial=8):
+            self._cond = threading.Condition()
+            self._permits = initial
+            self._avail = initial
+
+        def acquire(self):
+            with self._cond:
+                while self._avail <= 0:
+                    self._cond.wait()
+                self._avail -= 1
+
+        def release(self):
+            with self._cond:
+                if self._avail < self._permits:
+                    self._avail += 1
+                    self._cond.notify(1)
+
+        def set_permits(self, n):
+            with self._cond:
+                n = max(1, n)
+                if n > self._permits:
+                    diff = n - self._permits
+                    self._avail += diff
+                    self._permits = n
+                    for _ in range(diff):
+                        self._cond.notify(1)
+                else:
+                    self._permits = n
+                    if self._avail > self._permits:
+                        self._avail = self._permits
+
+    _raw_sema = _DynamicSema(8)
+    _max_desired = 8  # 用户设定的并发数上限，由 process_files 更新
+    _dynamic_mode = True  # 是否启用内存自适应调控
+    _current_permits = 8  # 当前实际许可数，供 UI 读取
+
+    @classmethod
+    def _update_max_desired(cls, n):
+        cls._max_desired = max(1, n)
+
+    @classmethod
+    def _start_memory_monitor(cls):
+        if cls._raw_monitor_started:
+            return
+        cls._raw_monitor_started = True
+
+        def _monitor():
+            while True:
+                try:
+                    mem_mb = cls._avail_memory_mb()
+                    if mem_mb < 500:
+                        base = 1
+                    elif mem_mb < 1000:
+                        base = 2
+                    elif mem_mb < 2000:
+                        base = 4
+                    else:
+                        base = cls._max_desired  # 内存充裕时不额外限制
+                    if cls._dynamic_mode:
+                        n = min(base, cls._max_desired)
+                    else:
+                        n = cls._max_desired
+                    cls._raw_sema.set_permits(n)
+                    cls._current_permits = n
+                except Exception:
+                    pass
+                time.sleep(2)
+
+        t = threading.Thread(target=_monitor, daemon=True)
+        t.start()
+        print(f"[内存] 监控线程已启动 (可用 {cls._avail_memory_mb()} MB, 上限 {cls._max_desired})")
+
     def _load_rgb(self, image_path, as_bgr=False):
-        rgb = load_image_rgb(image_path)
-        return rgb[:, :, ::-1].copy() if as_bgr else rgb
+        self._start_memory_monitor()
+        self._raw_sema.acquire()
+        try:
+            rgb = load_image_rgb(image_path)
+            return rgb[:, :, ::-1].copy() if as_bgr else rgb
+        finally:
+            self._raw_sema.release()
 
     def _full_image_sharpness(self, rgb):
         """对整图计算拉普拉斯方差，返回 (分数, 图像中心)"""
@@ -460,6 +557,7 @@ class RawSharpnessPicker:
                 padded = np.zeros((size, size, 3), dtype=np.uint8)
                 padded[:region.shape[0], :region.shape[1]] = region
                 region = padded
+            del rgb
             return region
         except Exception as e:
             print(f"提取区域失败 {image_path}: {e}")
@@ -481,26 +579,52 @@ class RawSharpnessPicker:
         if h < 2 or w < 2:
             return ch
         h2, w2 = h - h % 2, w - w % 2
-        ch = ch[:h2, :w2]
+        ch2 = ch[:h2, :w2]
         # 前向 Haar DWT
-        LL = (ch[0::2, 0::2] + ch[0::2, 1::2] + ch[1::2, 0::2] + ch[1::2, 1::2]) * 0.25
-        LH = (ch[0::2, 0::2] + ch[1::2, 0::2] - ch[0::2, 1::2] - ch[1::2, 1::2]) * 0.25
-        HL = (ch[0::2, 0::2] - ch[1::2, 0::2] + ch[0::2, 1::2] - ch[1::2, 1::2]) * 0.25
-        HH = (ch[0::2, 0::2] - ch[1::2, 0::2] - ch[0::2, 1::2] + ch[1::2, 1::2]) * 0.25
+        LL = (ch2[0::2, 0::2] + ch2[0::2, 1::2] + ch2[1::2, 0::2] + ch2[1::2, 1::2]) * 0.25
+        LH = (ch2[0::2, 0::2] + ch2[1::2, 0::2] - ch2[0::2, 1::2] - ch2[1::2, 1::2]) * 0.25
+        HL = (ch2[0::2, 0::2] - ch2[1::2, 0::2] + ch2[0::2, 1::2] - ch2[1::2, 1::2]) * 0.25
+        HH = (ch2[0::2, 0::2] - ch2[1::2, 0::2] - ch2[0::2, 1::2] + ch2[1::2, 1::2]) * 0.25
         # 软阈值
         LH = np.maximum(0, np.abs(LH) - threshold) * np.sign(LH)
         HL = np.maximum(0, np.abs(HL) - threshold) * np.sign(HL)
         HH = np.maximum(0, np.abs(HH) - threshold) * np.sign(HH)
         # 逆 Haar DWT
-        recon = np.zeros_like(ch, dtype=np.float32)
+        recon = np.zeros((h2, w2), dtype=np.float32)
         recon[0::2, 0::2] = LL + LH + HL + HH
         recon[0::2, 1::2] = LL - LH + HL - HH
         recon[1::2, 0::2] = LL + LH - HL - HH
         recon[1::2, 1::2] = LL - LH - HL + HH
+        # 若原图奇数尺寸，补回最后一行/列
+        if recon.shape != (h, w):
+            result = np.zeros((h, w), dtype=np.float32)
+            result[:h2, :w2] = recon
+            result[:h2, w2:] = recon[:, -1:]   # 补右侧
+            result[h2:, :w2] = recon[-1:, :]   # 补底部
+            result[h2:, w2:] = recon[-1, -1]   # 补右下角
+            return result
         return recon
 
+    @staticmethod
+    def _apply_guided(gray, img, r, eps):
+        """以 gray 为引导图对 RGB img 做导向滤波"""
+        out = np.zeros_like(img)
+        for c in range(3):
+            mI = cv2.boxFilter(gray, -1, (r, r))
+            mp = cv2.boxFilter(img[:,:,c], -1, (r, r))
+            mIp = cv2.boxFilter(gray * img[:,:,c], -1, (r, r))
+            mII = cv2.boxFilter(gray * gray, -1, (r, r))
+            cov = mIp - mI * mp
+            var = mII - mI * mI
+            a = cov / (var + eps)
+            b = mp - a * mI
+            ma = cv2.boxFilter(a, -1, (r, r))
+            mb = cv2.boxFilter(b, -1, (r, r))
+            out[:,:,c] = ma * gray + mb
+        return np.clip(out, 0, 255).astype(np.uint8)
+
     def _denoise(self, region, mode, strength):
-        """对裁切区域降噪，mode: 0=无 1=双边 2=导向 3=小波+导向; strength: 0-100"""
+        """对裁切区域降噪，mode: 0=无 1=双边 2=导向 3=小波+导向 4=NLM; strength: 0-100"""
         if mode == 0 or strength <= 0:
             return region
         if mode == 1:
@@ -513,20 +637,7 @@ class RawSharpnessPicker:
             eps = max(10, strength ** 2)
             f = region.astype(np.float32)
             gray = 0.2989 * f[:,:,0] + 0.5870 * f[:,:,1] + 0.1140 * f[:,:,2]
-            out = np.zeros_like(f)
-            for c in range(3):
-                mI = cv2.boxFilter(gray, -1, (r, r))
-                mp = cv2.boxFilter(f[:,:,c], -1, (r, r))
-                mIp = cv2.boxFilter(gray * f[:,:,c], -1, (r, r))
-                mII = cv2.boxFilter(gray * gray, -1, (r, r))
-                cov = mIp - mI * mp
-                var = mII - mI * mI
-                a = cov / (var + eps)
-                b = mp - a * mI
-                ma = cv2.boxFilter(a, -1, (r, r))
-                mb = cv2.boxFilter(b, -1, (r, r))
-                out[:,:,c] = ma * gray + mb
-            return np.clip(out, 0, 255).astype(np.uint8)
+            return self._apply_guided(gray, f, r, eps)
         elif mode == 3:
             # Haar 小波软阈值 → 导向滤波
             threshold = max(1, strength * 0.8)
@@ -534,24 +645,13 @@ class RawSharpnessPicker:
             out = np.zeros_like(f)
             for c in range(3):
                 out[:,:,c] = self._wavelet_denoise(f[:,:,c], threshold)
-            # 导向滤波进一步平滑
             r = max(3, strength // 15 * 2 + 1)
             eps = max(10, strength * strength)
             gray = 0.2989 * out[:,:,0] + 0.5870 * out[:,:,1] + 0.1140 * out[:,:,2]
-            result = np.zeros_like(out)
-            for c in range(3):
-                mI = cv2.boxFilter(gray, -1, (r, r))
-                mp = cv2.boxFilter(out[:,:,c], -1, (r, r))
-                mIp = cv2.boxFilter(gray * out[:,:,c], -1, (r, r))
-                mII = cv2.boxFilter(gray * gray, -1, (r, r))
-                cov = mIp - mI * mp
-                var = mII - mI * mI
-                a = cov / (var + eps)
-                b = mp - a * mI
-                ma = cv2.boxFilter(a, -1, (r, r))
-                mb = cv2.boxFilter(b, -1, (r, r))
-                result[:,:,c] = ma * gray + mb
-            return np.clip(result, 0, 255).astype(np.uint8)
+            return self._apply_guided(gray, out, r, eps)
+        elif mode == 4:
+            h = max(1, strength * 0.5)
+            return cv2.fastNlMeansDenoisingColored(region, None, h, h, 7, 21)
         return region
 
     def _process_one(self, file_path, manual_center, crop_size, detect_mode=0, use_exif=True,
@@ -568,7 +668,7 @@ class RawSharpnessPicker:
             eff_strength = denoise_strength
             if eff_mode > 0:
                 try:
-                    iso_val = et[0].get('ISO', '') if isinstance(et, list) and len(et) > 0 else ''
+                    iso_val = et.get('ISO', '')
                     if iso_val:
                         iso = int(float(str(iso_val)))
                         if iso <= iso_threshold:
@@ -592,6 +692,7 @@ class RawSharpnessPicker:
                 top = (h - side) // 2; left = (w - side) // 2
                 region = rgb[top:top + side, left:left + side]
                 exif_info = self._exiftool_meta(file_path, et_data=et)
+                del rgb
                 return {'path': file_path, 'name': os.path.basename(file_path),
                         'focus_point': focus_point, 'exif_info': exif_info,
                         'sharpness': sharpness, 'region': region,
@@ -607,6 +708,7 @@ class RawSharpnessPicker:
                     'sharpness': sharpness, 'region': region,
                     'crop_size': crop_size, 'exif_success': exif_ok}
         except Exception:
+            import traceback; traceback.print_exc()
             return {'path': file_path, 'name': os.path.basename(file_path),
                     'focus_point': (0, 0), 'exif_info': {},
                     'sharpness': -1, 'region': None,
@@ -616,6 +718,7 @@ class RawSharpnessPicker:
                       cancel_flag=None, crop_size=600, max_workers=4, detect_mode=0, use_exif=True,
                       denoise_mode=0, denoise_strength=5,
                       iso_auto=False, iso_threshold=800):
+        self._update_max_desired(max_workers)
         from concurrent.futures import ThreadPoolExecutor, as_completed
         self.results = []
         if not file_paths: return self.results

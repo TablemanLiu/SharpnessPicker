@@ -652,7 +652,7 @@ class DashboardPage(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("DashboardPage")
-        self._crop_size = 600; self._manual = False
+        self._crop_size = 600
         self._setup_ui()
 
     def _setup_ui(self):
@@ -690,13 +690,7 @@ class DashboardPage(QFrame):
             setattr(self, '_crop_size', v), self.crop_lbl.setText(f"{v}×{v}")))
         cr.addWidget(self.crop_slider); self.crop_lbl = BodyLabel("600×600"); self.crop_lbl.setFixedWidth(80); cr.addWidget(self.crop_lbl)
         cl.addLayout(cr)
-        mr = QHBoxLayout(); mr.setSpacing(12)
-        mr.addWidget(BodyLabel("对焦点检测"))
-        self.focus_combo = ComboBox()
-        self.focus_combo.addItems(["自动检测（推荐）", "手动框选"])
-        self.focus_combo.setMinimumWidth(180)
-        self.focus_combo.currentIndexChanged.connect(lambda i: setattr(self, '_manual', i == 1))
-        mr.addWidget(self.focus_combo); mr.addStretch(); cl.addLayout(mr)
+        cl.addStretch()  # focus_combo 已移除
 
         # 按钮
         br = QHBoxLayout(); br.setAlignment(Qt.AlignCenter); br.setSpacing(16)
@@ -773,8 +767,6 @@ class DashboardPage(QFrame):
 
     @property
     def crop_size(self): return self._crop_size
-    @property
-    def manual(self): return self._manual
 
 
 # ═══════════════════════════════════════════════════════════════════════

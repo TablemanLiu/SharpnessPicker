@@ -171,17 +171,7 @@ class MainWindow(MSFluentWindow):
             "图片处理完成后自动跳转到排名界面（关闭则停留在当前页面）",
             ConfigItem("Processing", "JumpToRanking", False), settings_inner)
         processing_group.addSettingCard(self._jump_card)
-        focus_opts = ["自动检测（推荐）", "手动框选"]
-        self._focus_card = ComboBoxSettingCard(
-            OptionsConfigItem("Processing", "FocusMode", "自动检测（推荐）", OptionsValidator(focus_opts)),
-            FI.VIEW, "对焦点检测", "自动检测失败时回退到网格搜索；或选择手动框选定位",
-            focus_opts, settings_inner)
-        self._focus_card.comboBox.currentIndexChanged.connect(
-            lambda i: (setattr(self._dash, '_manual', i == 1),
-                       self._dash.focus_combo.setCurrentIndex(i)))
-        self._dash.focus_combo.currentIndexChanged.connect(
-            lambda i: self._focus_card.comboBox.setCurrentIndex(i))
-        processing_group.addSettingCard(self._focus_card)
+        # _focus_card 已移除（功能由 _detect_card 替代）
         processing_group.addSettingCard(self._crop_card)
         cpu_max = max(16, os.cpu_count() or 4)
         workers = [str(i) for i in range(1, cpu_max + 1)]
@@ -190,6 +180,13 @@ class MainWindow(MSFluentWindow):
             FI.SPEED_HIGH, "并发任务数", "同时处理的照片数量（越高越快但占内存）",
             workers, settings_inner)
         processing_group.addSettingCard(self._workers_card)
+        self._dynamic_thread_card = SwitchSettingCard(
+            FI.SPEED_HIGH, "内存自适应 · 当前: 8 线程",
+            "关闭后按设定的并发数运行，不因内存不足自动减线",
+            ConfigItem("Processing", "DynamicThreads", True), settings_inner)
+        self._dynamic_thread_card.switchButton.checkedChanged.connect(
+            lambda v: setattr(RawSharpnessPicker, '_dynamic_mode', v))
+        processing_group.addSettingCard(self._dynamic_thread_card)
         detect_opts = ["整图清晰度", "手动框选"]
         self._detect_card = ComboBoxSettingCard(
             OptionsConfigItem("Processing", "DetectMode", "手动框选", OptionsValidator(detect_opts)),
@@ -211,9 +208,9 @@ class MainWindow(MSFluentWindow):
             ConfigItem("Denoise", "ISOAuto", False), settings_inner)
         denoise_group.addSettingCard(self._iso_denoise_card)
         self._denoise_card = ComboBoxSettingCard(
-            OptionsConfigItem("Denoise", "Mode", "无", OptionsValidator(["无", "双边滤波", "导向滤波", "小波+导向"])),
+            OptionsConfigItem("Denoise", "Mode", "无", OptionsValidator(["无", "双边滤波", "导向滤波", "小波+导向", "NLM"])),
             FI.EDIT, "降噪滤波", "选择降噪算法类型（仅 ISO 自动降噪开启且超过阈值时生效）",
-            ["无", "双边滤波", "导向滤波", "小波+导向"], settings_inner)
+            ["无", "双边滤波", "导向滤波", "小波+导向", "NLM"], settings_inner)
         denoise_group.addSettingCard(self._denoise_card)
         self._denoise_strength_card = RangeSettingCard(
             RangeConfigItem("Denoise", "Strength", 30, RangeValidator(0, 100)),
@@ -414,8 +411,7 @@ class MainWindow(MSFluentWindow):
         self.addSubInterface(page, FI.PHOTO, nav_name, position=NavigationItemPosition.SCROLL)
         self._batch_pages[batch_id] = (page, ranking)
 
-    def _update_batch_nav_name(self, batch_id, name, status):
-        pass  # 动态更新导航项文本在 FluentWindow 中暂无简单 API，通过重建实现
+    # _update_batch_nav_name 已移除（空方法） 动态更新导航项文本在 FluentWindow 中暂无简单 API，通过重建实现
         # 状态通过 AllBatchesPage 体现
 
     def _on_new_batch(self, files):
@@ -451,7 +447,7 @@ class MainWindow(MSFluentWindow):
         def on_done(bid, results):
             self._dash.set_processing(False)
             print(f"[计时] 批次 {name} 处理完成: {time.time() - _batch_start_t:.2f} 秒")
-            b = self._bm.get(bid); self._update_batch_nav_name(bid, b.name, "done")
+            b = self._bm.get(bid)
             if bid in self._batch_pages:
                 _, ranking = self._batch_pages[bid]; ranking.set_results(results)
             self.all_batches_page.refresh()
@@ -467,7 +463,6 @@ class MainWindow(MSFluentWindow):
                 self._on_batch_selected(bid)
         def on_error(bid, msg):
             self._dash.set_processing(False)
-            self._update_batch_nav_name(bid, self._bm.get(bid).name, "error")
             InfoBar.error("错误", f"处理出错: {msg[:200]}", duration=5000, parent=self)
             self.all_batches_page.refresh()
 
@@ -499,7 +494,7 @@ class MainWindow(MSFluentWindow):
                 dlg = ManualSelectDialog(r['path'], parent=self)
                 if dlg.exec_() not in (QDialog.Accepted,) or not dlg.result():
                     break
-                cx, cy = dlg.result()
+                cx, cy, _ = dlg.result()
                 b = self._bm.get(bid)
                 if b:
                     b.manual_center = (cx, cy)
@@ -797,7 +792,6 @@ class MainWindow(MSFluentWindow):
 
         def on_done(bid, results):
             self._dash.set_processing(False)
-            self._update_batch_nav_name(bid, b.name, "done")
             if bid in self._batch_pages:
                 _, ranking = self._batch_pages[bid]
                 ranking.set_results(results)
@@ -821,7 +815,10 @@ class MainWindow(MSFluentWindow):
         def _timed_done(bid, results):
             print(f"[计时] 重新批处理完成: {time.time() - _re_t:.2f} 秒")
             _orig_done(bid, results)
+        detect_mode = 0 if self._detect_card.comboBox.currentIndex() == 1 else 1
+        use_exif = not self._no_exif_card.switchButton.isChecked()
         b.start(on_progress, _timed_done, on_error, max_workers=mw,
+                detect_mode=detect_mode, use_exif=use_exif,
                 denoise_mode=dnm, denoise_strength=dns,
                 iso_auto=iso_a, iso_threshold=iso_t)
 
@@ -1090,7 +1087,7 @@ class MainWindow(MSFluentWindow):
         labels = {0: "待删除文件夹", 1: "回收站", 2: path or "自定义路径"}
         total = 0
         for b in self._bm.all_batches():
-            if b.status == 'done':
+            if b.status == 'done' and not b.kept:
                 if not b.results:
                     load_batch_results(b)
                 n, _ = b.picker.keep_sharpest_only(output_mode=mode, custom_path=path)
@@ -1164,6 +1161,27 @@ def main():
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
 
     app = QApplication(sys.argv)
+
+    # ── EXE 启动检查：是否放在单独文件夹 ──
+    if getattr(sys, 'frozen', False):
+        exe_dir = os.path.dirname(sys.executable)
+        try:
+            other = [f for f in os.listdir(exe_dir)
+                     if f != 'data' and not f.lower().endswith('.exe')
+                     and f not in ('icon', 'audio', 'exiftool-13.58_64', '__pycache__')]
+            if other:
+                from qfluentwidgets import MessageBoxBase, TitleLabel, BodyLabel
+                _dlg = MessageBoxBase(None)
+                _dlg.titleLabel = TitleLabel("建议")
+                _dlg.contentLabel = BodyLabel("建议将本 exe 文件放在单独的文件夹中运行")
+                _dlg.viewLayout.addWidget(_dlg.titleLabel)
+                _dlg.viewLayout.addWidget(_dlg.contentLabel)
+                _dlg.yesButton.setText("知道了")
+                _dlg.cancelButton.hide()
+                _dlg.exec_()
+        except Exception:
+            pass
+
     # 按屏幕 DPI 缩放字体，2K/4K 屏不会太小
     screen = app.primaryScreen()
     if screen:
@@ -1241,11 +1259,6 @@ def main():
     window._dash._crop_size = crop_saved
     window._dash.crop_lbl.setText(f"{crop_saved}×{crop_saved}")
 
-    focus_idx = 1 if settings.get('manual_focus', False) else 0
-    window._focus_card.comboBox.setCurrentIndex(focus_idx)
-    window._dash.focus_combo.setCurrentIndex(focus_idx)
-    window._dash._manual = (focus_idx == 1)
-
     jump_saved = settings.get('jump', False)
     window._jump_card.switchButton.setChecked(jump_saved)
 
@@ -1282,6 +1295,14 @@ def main():
     window._denoise_strength_card.contentLabel.setText(str(denoise_strength))
     window._iso_denoise_card.switchButton.setChecked(settings.get('iso_auto', False))
     window._iso_threshold_card.slider.setValue(settings.get('iso_threshold', 800))
+    dynamic_on = settings.get('dynamic_threads', True)
+    window._dynamic_thread_card.switchButton.setChecked(dynamic_on)
+    RawSharpnessPicker._dynamic_mode = dynamic_on
+    from PyQt5.QtCore import QTimer as _PermitTimer
+    _permit_timer = _PermitTimer()
+    _permit_timer.timeout.connect(lambda: window._dynamic_thread_card.setTitle(
+        f"内存自适应 · 当前: {RawSharpnessPicker._current_permits} 线程"))
+    _permit_timer.start(1000)
     phash_threshold = settings.get('phash_threshold', 20)
     window._phash_threshold_card.slider.setValue(phash_threshold)
 
@@ -1320,6 +1341,32 @@ def main():
     recursive_saved = settings.get('recursive', True)
     window._recursive_card.switchButton.setChecked(recursive_saved)
 
+    # ── 定时自动保存设置 ──
+    _autosave_timer = QTimer()
+    _autosave_timer.timeout.connect(lambda: save_settings({
+        'theme': {0: 'dark', 1: 'light', 2: 'auto'}.get(window._theme_card.comboBox.currentIndex(), 'auto'),
+        'mica': window._mica_card.switchButton.isChecked(),
+        'crop_size': window._crop_card.slider.value(),
+        'jump': window._jump_card.switchButton.isChecked(),
+        'workers': window._workers_card.comboBox.currentText(),
+        'output_mode': window._output_card.comboBox.currentIndex(),
+        'output_path': window._output_path_edit.text(),
+        'sound_idx': window._sound_card.comboBox.currentIndex(),
+        'cleanup': window._cleanup_card.comboBox.currentIndex(),
+        'notify': window._notify_card.switchButton.isChecked(),
+        'detect_mode': window._detect_card.comboBox.currentIndex(),
+        'force_no_exif': window._no_exif_card.switchButton.isChecked(),
+        'denoise_mode': window._denoise_card.comboBox.currentIndex(),
+        'denoise_strength': window._denoise_strength_card.slider.value(),
+        'iso_auto': window._iso_denoise_card.switchButton.isChecked(),
+        'iso_threshold': window._iso_threshold_card.slider.value(),
+        'dynamic_threads': window._dynamic_thread_card.switchButton.isChecked(),
+        'phash_threshold': window._phash_threshold_card.slider.value(),
+        'thumb_full': window._thumb_full_card.comboBox.currentIndex(),
+        'recursive': window._recursive_card.switchButton.isChecked(),
+    }))
+    _autosave_timer.start(30000)  # 每 30 秒自动保存
+
     # ── 退出时保存 + 清理 ──
     def on_quit():
         ci = window._cleanup_card.comboBox.currentIndex()
@@ -1341,7 +1388,6 @@ def main():
                 window._theme_card.comboBox.currentIndex(), 'auto'),
             'mica': window._mica_card.switchButton.isChecked(),
             'crop_size': window._crop_card.slider.value(),
-            'manual_focus': window._focus_card.comboBox.currentIndex() == 1,
             'jump': window._jump_card.switchButton.isChecked(),
             'workers': window._workers_card.comboBox.currentText(),
             'output_mode': window._output_card.comboBox.currentIndex(),
@@ -1355,6 +1401,7 @@ def main():
             'denoise_strength': window._denoise_strength_card.slider.value(),
             'iso_auto': window._iso_denoise_card.switchButton.isChecked(),
             'iso_threshold': window._iso_threshold_card.slider.value(),
+            'dynamic_threads': window._dynamic_thread_card.switchButton.isChecked(),
             'phash_threshold': window._phash_threshold_card.slider.value(),
             'thumb_full': window._thumb_full_card.comboBox.currentIndex(),
             'recursive': window._recursive_card.switchButton.isChecked(),
