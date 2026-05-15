@@ -685,10 +685,10 @@ class DashboardPage(QFrame):
         # 裁切 + 对焦
         cr = QHBoxLayout(); cr.setSpacing(16)
         cr.addWidget(BodyLabel("裁切区域"))
-        self.crop_slider = Slider(Qt.Horizontal); self.crop_slider.setRange(50, 2000); self.crop_slider.setValue(600)
+        self.crop_slider = Slider(Qt.Horizontal); self.crop_slider.setRange(50, 2000); self.crop_slider.setValue(800)
         self.crop_slider.valueChanged.connect(lambda v: (
             setattr(self, '_crop_size', v), self.crop_lbl.setText(f"{v}×{v}")))
-        cr.addWidget(self.crop_slider); self.crop_lbl = BodyLabel("600×600"); self.crop_lbl.setFixedWidth(80); cr.addWidget(self.crop_lbl)
+        cr.addWidget(self.crop_slider); self.crop_lbl = BodyLabel("800×800"); self.crop_lbl.setFixedWidth(80); cr.addWidget(self.crop_lbl)
         cl.addLayout(cr)
         cl.addStretch()  # focus_combo 已移除
 

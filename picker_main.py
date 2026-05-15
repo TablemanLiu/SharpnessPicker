@@ -156,8 +156,8 @@ class MainWindow(MSFluentWindow):
         # ── 处理 ──
         processing_group = SettingCardGroup("处理", settings_inner)
         self._crop_card = RangeSettingCard(
-            RangeConfigItem("Processing", "CropSize", 600, RangeValidator(50, 2000)),
-            FI.ZOOM, "默认裁切尺寸", "600×600 像素", settings_inner)
+            RangeConfigItem("Processing", "CropSize", 800, RangeValidator(50, 2000)),
+            FI.ZOOM, "默认裁切尺寸", "800×800 像素", settings_inner)
         self._crop_card.slider.valueChanged.connect(
             lambda v: self._crop_card.contentLabel.setText(f"{v}×{v} 像素"))
         self._crop_card.slider.valueChanged.connect(
@@ -177,7 +177,7 @@ class MainWindow(MSFluentWindow):
         workers = [str(i) for i in range(1, cpu_max + 1)]
         self._workers_card = ComboBoxSettingCard(
             OptionsConfigItem("Processing", "Workers", "8", OptionsValidator(workers)),
-            FI.SPEED_HIGH, "并发任务数", "同时处理的照片数量（越高越快但占内存）",
+            FI.SPEED_HIGH, "并发任务数", "同时处理的照片数量（越高越快但占内存）——大胆点，直接拉满",
             workers, settings_inner)
         processing_group.addSettingCard(self._workers_card)
         self._dynamic_thread_card = SwitchSettingCard(
@@ -205,10 +205,10 @@ class MainWindow(MSFluentWindow):
         self._iso_denoise_card = SwitchSettingCard(
             FI.SETTING, "ISO自动降噪（总开关）",
             "关闭时所有降噪关闭；开启后仅 ISO 超过阈值时降噪",
-            ConfigItem("Denoise", "ISOAuto", False), settings_inner)
+            ConfigItem("Denoise", "ISOAuto", True), settings_inner)
         denoise_group.addSettingCard(self._iso_denoise_card)
         self._denoise_card = ComboBoxSettingCard(
-            OptionsConfigItem("Denoise", "Mode", "无", OptionsValidator(["无", "双边滤波", "导向滤波", "小波+导向", "NLM"])),
+            OptionsConfigItem("Denoise", "Mode", "双边滤波", OptionsValidator(["无", "双边滤波", "导向滤波", "小波+导向", "NLM"])),
             FI.EDIT, "降噪滤波", "选择降噪算法类型（仅 ISO 自动降噪开启且超过阈值时生效）",
             ["无", "双边滤波", "导向滤波", "小波+导向", "NLM"], settings_inner)
         denoise_group.addSettingCard(self._denoise_card)
@@ -219,7 +219,7 @@ class MainWindow(MSFluentWindow):
             lambda v: self._denoise_strength_card.contentLabel.setText(f"{v}"))
         denoise_group.addSettingCard(self._denoise_strength_card)
         self._iso_threshold_card = RangeSettingCard(
-            RangeConfigItem("Denoise", "ISOThreshold", 800, RangeValidator(100, 8000)),
+            RangeConfigItem("Denoise", "ISOThreshold", 2000, RangeValidator(100, 8000)),
             FI.SEARCH, "ISO阈值", "ISO 超过此值时触发降噪，低于此值不降噪", settings_inner)
         denoise_group.addSettingCard(self._iso_threshold_card)
         sl.addWidget(denoise_group)
@@ -1132,6 +1132,7 @@ def main():
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
 
     app = QApplication(sys.argv)
+    setTheme(start_theme); setThemeColor("#00ed64")
 
     # ── EXE 启动检查：是否放在单独文件夹 ──
     if getattr(sys, 'frozen', False):
@@ -1141,12 +1142,8 @@ def main():
                      if f != 'data' and not f.lower().endswith('.exe')
                      and f not in ('icon', 'audio', 'exiftool-13.58_64', '__pycache__')]
             if other:
-                from qfluentwidgets import MessageBoxBase, TitleLabel, BodyLabel
-                _dlg = MessageBoxBase(None)
-                _dlg.titleLabel = TitleLabel("建议")
-                _dlg.contentLabel = BodyLabel("建议将本 exe 文件放在单独的文件夹中运行")
-                _dlg.viewLayout.addWidget(_dlg.titleLabel)
-                _dlg.viewLayout.addWidget(_dlg.contentLabel)
+                from qfluentwidgets import Dialog
+                _dlg = Dialog("建议", "将本 exe 文件放在单独的文件夹中运行", None)
                 _dlg.yesButton.setText("知道了")
                 _dlg.cancelButton.hide()
                 _dlg.exec_()
@@ -1176,7 +1173,6 @@ def main():
     """)
     icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon", "SharpnessPicker.ico")
     if os.path.exists(icon_path): app.setWindowIcon(QIcon(icon_path))
-    setTheme(start_theme); setThemeColor("#00ed64")
 
     # 开发者工具：Ctrl+Shift+D 切换组件名显示
     from PyQt5.QtCore import QObject as QObj
@@ -1224,7 +1220,7 @@ def main():
     mica = settings.get('mica', True)
     window._mica_card.switchButton.setChecked(mica)
 
-    crop_saved = settings.get('crop_size', 600)
+    crop_saved = settings.get('crop_size', 800)
     window._crop_card.slider.setValue(crop_saved)
     window._dash.crop_slider.setValue(crop_saved)
     window._dash._crop_size = crop_saved
@@ -1259,13 +1255,13 @@ def main():
     window._detect_card.comboBox.setCurrentIndex(detect_mode)
     force_no_exif = settings.get('force_no_exif', False)
     window._no_exif_card.switchButton.setChecked(force_no_exif)
-    denoise_mode = settings.get('denoise_mode', 0)
+    denoise_mode = settings.get('denoise_mode', 1)
     window._denoise_card.comboBox.setCurrentIndex(denoise_mode)
     denoise_strength = settings.get('denoise_strength', 30)
     window._denoise_strength_card.slider.setValue(denoise_strength)
     window._denoise_strength_card.contentLabel.setText(str(denoise_strength))
-    window._iso_denoise_card.switchButton.setChecked(settings.get('iso_auto', False))
-    window._iso_threshold_card.slider.setValue(settings.get('iso_threshold', 800))
+    window._iso_denoise_card.switchButton.setChecked(settings.get('iso_auto', True))
+    window._iso_threshold_card.slider.setValue(settings.get('iso_threshold', 2000))
     dynamic_on = settings.get('dynamic_threads', True)
     window._dynamic_thread_card.switchButton.setChecked(dynamic_on)
     RawSharpnessPicker._dynamic_mode = dynamic_on

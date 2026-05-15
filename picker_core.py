@@ -134,19 +134,15 @@ def restore_from_recycle_bin(file_path):
     import ctypes
 
     FO_RESTORE = 6
-    FOF_ALLOWUNDO = 0x40
     FOF_NOCONFIRMATION = 0x10
     FOF_SILENT = 0x4
     FOF_NOERRORUI = 0x400
-    pFrom = file_path + '\0\0'
+    buf = ctypes.create_unicode_buffer(file_path + '\0')
     op = _SHFILEOPSTRUCTW()
     op.wFunc = FO_RESTORE
-    op.pFrom = pFrom
+    op.pFrom = ctypes.cast(buf, wintypes.LPCWSTR)
     op.fFlags = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
-    try:
-        return ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) == 0
-    except Exception:
-        return False
+    return ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) == 0
 
 def move_to_recycle_bin(file_path):
     """将文件移动到 Windows 回收站, 成功返回 True"""
@@ -158,16 +154,12 @@ def move_to_recycle_bin(file_path):
     FOF_SILENT = 0x4
     FOF_NOERRORUI = 0x400
 
-    pFrom = file_path + '\0\0'
+    buf = ctypes.create_unicode_buffer(file_path + '\0')
     op = _SHFILEOPSTRUCTW()
     op.wFunc = FO_DELETE
-    op.pFrom = pFrom
+    op.pFrom = ctypes.cast(buf, wintypes.LPCWSTR)
     op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
-
-    try:
-        return ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) == 0
-    except Exception:
-        return False
+    return ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) == 0
 
 def _build_dct_matrix(n):
     """DCT-II 变换矩阵, 缓存复用"""
