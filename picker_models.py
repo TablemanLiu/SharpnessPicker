@@ -32,11 +32,11 @@ class BatchInfo:
         self._cancel = threading.Event()
         self._worker = None
 
-    def start(self, progress_cb, done_cb, error_cb, max_workers=4, grid_mode=0, use_exif=True):
+    def start(self, progress_cb, done_cb, error_cb, max_workers=4, detect_mode=0, use_exif=True):
         self.status = "processing"
         self._cancel.clear()
         self._worker = ProcessWorker(self.picker, self.files, self.crop_size,
-                                     self._cancel, self.manual_center, max_workers, grid_mode, use_exif)
+                                     self._cancel, self.manual_center, max_workers, detect_mode, use_exif)
         self._worker.progress.connect(progress_cb)
         self._worker.finished.connect(lambda r: self._on_done(r, done_cb))
         self._worker.error.connect(lambda m: self._on_error(m, error_cb))

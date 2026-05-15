@@ -14,16 +14,16 @@ except ImportError:
 from picker_core import RawSharpnessPicker, phash, hamming_distance
 class ProcessWorker(QThread):
     progress = pyqtSignal(int, int, str); finished = pyqtSignal(list); error = pyqtSignal(str)
-    def __init__(self, picker, files, cs, cancel, manual_center=None, max_workers=4, grid_mode=0, use_exif=True, parent=None):
+    def __init__(self, picker, files, cs, cancel, manual_center=None, max_workers=4, detect_mode=0, use_exif=True, parent=None):
         super().__init__(parent)
         self._picker = picker; self._files = files; self._cs = cs
-        self._cancel = cancel; self._mc = manual_center; self._mw = max_workers; self._gm = grid_mode; self._ue = use_exif
+        self._cancel = cancel; self._mc = manual_center; self._mw = max_workers; self._dm = detect_mode; self._ue = use_exif
     def run(self):
         try:
             r = self._picker.process_files(self._files,
                 progress_callback=lambda c, t, f: self.progress.emit(c, t, f),
                 cancel_flag=self._cancel.is_set, crop_size=self._cs, manual_center=self._mc,
-                max_workers=self._mw, grid_mode=self._gm, use_exif=self._ue)
+                max_workers=self._mw, detect_mode=self._dm, use_exif=self._ue)
             if not self._cancel.is_set(): self.finished.emit(r)
         except Exception:
             import traceback; self.error.emit(traceback.format_exc())

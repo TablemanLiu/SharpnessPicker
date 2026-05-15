@@ -48,10 +48,9 @@ from qfluentwidgets import (
 from qframelesswindow import FramelessDialog
 from qfluentwidgets.common.config import OptionsConfigItem, RangeConfigItem, ConfigItem, OptionsValidator, RangeValidator
 
-from picker_core import (RawSharpnessPicker, load_image_rgb, _load_thumb_fast,
+from picker_core import (RawSharpnessPicker, _load_thumb_fast,
     region_to_pixmap, region_to_base64, base64_to_region,
     move_to_recycle_bin, restore_from_recycle_bin,
-    phash, group_photos_by_phash,
 )
 from picker_models import (BatchInfo, BatchManager,
     _app_dir, _data_dir, _batches_dir,
@@ -383,6 +382,7 @@ class MainWindow(MSFluentWindow):
         ranking.addPhotosRequested.connect(lambda: self._on_add_photos(batch_id))
         ranking.filesDropped.connect(lambda files: self._on_add_photos_files(batch_id, files))
         ranking.fileRemoved.connect(lambda path: self._on_remove_batch_file(batch_id, path))
+        ranking.refocusRequested.connect(lambda path: self._on_refocus_single(batch_id, path))
         ranking.batch = self._bm.get(batch_id)  # 让 RankingPage 能访问 batch 状态
         pl = QVBoxLayout(page); pl.setContentsMargins(0, 0, 0, 0); pl.addWidget(ranking)
         b = self._bm.get(batch_id)
@@ -399,22 +399,18 @@ class MainWindow(MSFluentWindow):
             ['.jpg', '.jpeg', '.png', '.arw', '.cr2', '.nef', '.raf', '.dng'])]
         if not supported: InfoBar.error("错误", "无支持格式", duration=3000, parent=self); return
         name = f"{len(supported)} 张"
-        crop = self._dash.crop_size; manual = self._dash.manual
+        crop = self._dash.crop_size
         manual_center = None
 
-        # 手动框选模式：先弹窗再运算，跳过 EXIF
-        if self._detect_card.comboBox.currentIndex() == 1:
+        # 强制不使用EXIF + 手动框选：先弹窗指定焦点，再运算
+        if self._detect_card.comboBox.currentIndex() == 1 and self._no_exif_card.switchButton.isChecked():
             dlg = ManualSelectDialog(supported[0], all_paths=supported, parent=self)
             if dlg.exec_() == QDialog.Accepted and dlg.result():
                 cx, cy, side = dlg.result(); manual_center = (cx, cy)
                 if side >= 20: crop = side
-            else: InfoBar.info("提示", "已取消", duration=2000, parent=self); return
-        elif manual:
-            dlg = ManualSelectDialog(supported[0], all_paths=supported, parent=self)
-            if dlg.exec_() == QDialog.Accepted and dlg.result():
-                cx, cy, side = dlg.result(); manual_center = (cx, cy)
-                if side >= 20: crop = side
-            else: InfoBar.info("提示", "已取消手动框选", duration=2000, parent=self); self._dash.focus_combo.setCurrentIndex(0); return
+            else:
+                InfoBar.info("提示", "已取消", duration=2000, parent=self)
+                return
 
         bid = self._bm.create(name, supported, crop)
         batch = self._bm.get(bid); batch.manual_center = manual_center
@@ -450,9 +446,12 @@ class MainWindow(MSFluentWindow):
             self.all_batches_page.refresh()
 
         mw = int(self._workers_card.comboBox.currentText())
-        grid_mode = min(self._detect_card.comboBox.currentIndex(), 1)
-        use_exif = False if manual_center else not self._no_exif_card.switchButton.isChecked()
-        batch.start(on_progress, on_done, on_error, max_workers=mw, use_exif=use_exif, grid_mode=grid_mode)
+        if manual_center:
+            detect_mode = 0
+        else:
+            detect_mode = 0 if self._detect_card.comboBox.currentIndex() == 1 else 1
+        use_exif = not self._no_exif_card.switchButton.isChecked()
+        batch.start(on_progress, on_done, on_error, max_workers=mw, use_exif=use_exif, detect_mode=detect_mode)
 
     def _on_manual_for_exif_fail(self, bid, failed_results):
         if not failed_results: return
@@ -571,10 +570,10 @@ class MainWindow(MSFluentWindow):
         picker = RawSharpnessPicker()
         cancel_flag = threading.Event()
         mw = int(self._workers_card.comboBox.currentText())
-        grid_mode = min(self._detect_card.comboBox.currentIndex(), 1)
+        detect_mode = 0 if self._detect_card.comboBox.currentIndex() == 1 else 1
         use_exif = not self._no_exif_card.switchButton.isChecked()
         self._scan_worker = ProcessWorker(picker, all_files, crop, cancel_flag,
-                                           max_workers=mw, grid_mode=gm)
+                                           max_workers=mw, detect_mode=detect_mode, use_exif=use_exif)
         self._scan_worker.progress.connect(lambda c, t, f: self._dash.set_progress(c, t, f))
         self._scan_worker.progress.connect(lambda c, t, f: self._dash.scanning_lbl.setText(
             f"处理中: {c}/{t}"))
@@ -788,6 +787,47 @@ class MainWindow(MSFluentWindow):
         if b and path in b.files:
             b.files.remove(path)
 
+    def _on_refocus_single(self, batch_id, path):
+        """单张重新框选：固定尺寸对话框，只移动不缩放"""
+        b = self._bm.get(batch_id)
+        if not b or not os.path.exists(path):
+            return
+        # 找到该图原有的焦点位置作为选框初始位置
+        cur_center = None
+        for r in b.results:
+            if r['path'] == path:
+                fp = r.get('focus_point')
+                if fp and len(fp) == 2:
+                    cur_center = (int(fp[0]), int(fp[1]))
+                break
+        dlg = ManualSelectDialog(path, parent=self, fixed_size=b.crop_size, center=cur_center)
+        if dlg.exec_() != QDialog.Accepted or not dlg.result():
+            return
+        cx, cy, _ = dlg.result()
+        b.manual_center = (cx, cy)  # 标记批次为手动框选模式
+        picker = RawSharpnessPicker()
+        new = picker.process_files([path], manual_center=(cx, cy), crop_size=b.crop_size,
+                                    max_workers=1, use_exif=False)
+        if not new:
+            return
+        nr = new[0]
+        # 更新 batch.results 中对应项
+        for i, r in enumerate(b.results):
+            if r['path'] == path:
+                b.results[i] = nr
+                break
+        else:
+            b.results.append(nr)
+        b.results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
+        b.picker.results = b.results
+        if batch_id in self._batch_pages:
+            _, ranking = self._batch_pages[batch_id]
+            ranking.set_results(b.results)
+        self.all_batches_page.refresh()
+        if self._jump_card.switchButton.isChecked():
+            self._on_batch_selected(batch_id)
+        InfoBar.success("完成", f"已重新框选: {os.path.basename(path)}", duration=2000, parent=self)
+
     def _on_add_photos(self, batch_id):
         b = self._bm.get(batch_id)
         if not b or b.status == 'processing':
@@ -814,12 +854,12 @@ class MainWindow(MSFluentWindow):
         # 只处理新增的照片
         old_results = list(b.results)
         picker = RawSharpnessPicker()
-        grid_mode = min(self._detect_card.comboBox.currentIndex(), 1)
+        detect_mode = 0 if self._detect_card.comboBox.currentIndex() == 1 else 1
         use_exif = not self._no_exif_card.switchButton.isChecked()
         new_results = picker.process_files(new_files, crop_size=b.crop_size,
                                             manual_center=b.manual_center,
                                             max_workers=int(self._workers_card.comboBox.currentText()),
-                                            grid_mode=gm)
+                                            detect_mode=detect_mode, use_exif=use_exif)
         all_results = old_results + new_results
         all_results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
         b.results = all_results; b.picker.results = all_results
@@ -852,12 +892,12 @@ class MainWindow(MSFluentWindow):
         # 只处理新增的照片
         old_results = list(b.results)
         picker = RawSharpnessPicker()
-        grid_mode = min(self._detect_card.comboBox.currentIndex(), 1)
+        detect_mode = 0 if self._detect_card.comboBox.currentIndex() == 1 else 1
         use_exif = not self._no_exif_card.switchButton.isChecked()
         new_results = picker.process_files(new_files, crop_size=b.crop_size,
                                             manual_center=b.manual_center,
                                             max_workers=int(self._workers_card.comboBox.currentText()),
-                                            grid_mode=gm)
+                                            detect_mode=detect_mode, use_exif=use_exif)
         all_results = old_results + new_results
         all_results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
         b.results = all_results; b.picker.results = all_results
@@ -1027,17 +1067,6 @@ class MainWindow(MSFluentWindow):
 # 后台线程
 # ═══════════════════════════════════════════════════════════════════════
 
-def _close_warning(win):
-    try:
-        if hasattr(win, "_scan_warning"):
-            win._scan_warning.close()
-    except RuntimeError:
-        pass
-    try:
-        del win._scan_warning
-    except AttributeError:
-        pass
-
 def _reload_thumbs(win, mode):
     """切换缩略图模式时重新加载所有页面（mode: 0=裁切, 1=原图, 2=原图+裁切）"""
     RankingPage._thumb_mode = mode
@@ -1147,10 +1176,10 @@ def main():
     window._dash.focus_combo.setCurrentIndex(focus_idx)
     window._dash._manual = (focus_idx == 1)
 
-    jump_saved = settings.get('jump', True)
+    jump_saved = settings.get('jump', False)
     window._jump_card.switchButton.setChecked(jump_saved)
 
-    workers_saved = settings.get('workers', '4')
+    workers_saved = settings.get('workers', '8')
     idx_w = max(0, window._workers_card.comboBox.findText(workers_saved))
     window._workers_card.comboBox.setCurrentIndex(idx_w)
 
@@ -1172,11 +1201,11 @@ def main():
     app.setProperty('notify_enabled', notify_saved)
 
     # ── 分组设置（在批次恢复之后才触发完整原图缩略图加载） ──
-    detect_mode = settings.get('detect_mode', 0)
+    detect_mode = settings.get('detect_mode', 1)
     window._detect_card.comboBox.setCurrentIndex(detect_mode)
     force_no_exif = settings.get('force_no_exif', False)
     window._no_exif_card.switchButton.setChecked(force_no_exif)
-    phash_threshold = settings.get('phash_threshold', 10)
+    phash_threshold = settings.get('phash_threshold', 20)
     window._phash_threshold_card.slider.setValue(phash_threshold)
 
     # ── 恢复保存的批次（显示加载提示） ──
@@ -1206,7 +1235,7 @@ def main():
         window._dash.scanning_lbl.setVisible(False)
 
     # ── 完整原图缩略图模式 ──
-    thumb_idx = settings.get('thumb_full', 0)
+    thumb_idx = settings.get('thumb_full', 2)
     RankingPage._thumb_mode = thumb_idx
     window._thumb_full_card.comboBox.setCurrentIndex(thumb_idx)
     window._thumb_full_card.comboBox.currentIndexChanged.connect(

@@ -163,11 +163,12 @@ class RankingCard(CardWidget):
     clicked = pyqtSignal(int)
     orderChanged = pyqtSignal()
 
-    def __init__(self, idx, result, thumb_px, results_ref, parent=None, use_full_thumb=False):
+    def __init__(self, idx, result, thumb_px, results_ref, parent=None, use_full_thumb=False, batch_label=None):
         super().__init__(parent)
         self.idx = idx
         self.result = result
         self.results_ref = results_ref
+        self._batch_label = batch_label
         self._drag_start = None
 
         self.setAcceptDrops(True)
@@ -236,22 +237,27 @@ class RankingCard(CardWidget):
 
         ei = result.get('exif_info', {})
         fp = result['focus_point']
-        loc = ei.get('FocusLocation', '')
-        exif_success = result.get('exif_success', False)
-        if loc and isinstance(loc, str) and len(loc.strip().split()) >= 4:
-            parts = loc.strip().split()
-            ls = f"焦点 EXIF ({parts[2]},{parts[3]})"
-        elif ei.get('AFAreaXPosition') or ei.get('AFAreaYPosition'):
-            ls = f"焦点 EXIF ({fp[0]},{fp[1]})"
-        elif ei.get('FocusPosition'):
-            ls = f"焦点 EXIF ({fp[0]},{fp[1]})"
-        elif exif_success:
-            ls = f"EXIF ({fp[0]},{fp[1]})"
-        elif ei.get('AFPointsInFocus'):
-            afp = str(ei['AFPointsInFocus'])
-            ls = f"网格 ({fp[0]},{fp[1]})"
+        if result.get('full_image_scan'):
+            ls = "整图清晰度"
+        elif self._batch_label:
+            ls = self._batch_label
         else:
-            ls = f"⚠ EXIF失败 ({fp[0]},{fp[1]})"
+                loc = ei.get('FocusLocation', '')
+                exif_success = result.get('exif_success', False)
+                if loc and isinstance(loc, str) and len(loc.strip().split()) >= 4:
+                    parts = loc.strip().split()
+                    ls = f"焦点 EXIF ({parts[2]},{parts[3]})"
+                elif ei.get('AFAreaXPosition') or ei.get('AFAreaYPosition'):
+                    ls = f"焦点 EXIF ({fp[0]},{fp[1]})"
+                elif ei.get('FocusPosition'):
+                    ls = f"焦点 EXIF ({fp[0]},{fp[1]})"
+                elif exif_success:
+                    ls = f"EXIF ({fp[0]},{fp[1]})"
+                elif ei.get('AFPointsInFocus'):
+                    afp = str(ei['AFPointsInFocus'])
+                    ls = f"网格 ({fp[0]},{fp[1]})"
+                else:
+                    ls = f"⚠ EXIF失败 ({fp[0]},{fp[1]})"
         fl = CaptionLabel(ls)
         view.addWidget(fl)
 
@@ -313,6 +319,10 @@ class RankingCard(CardWidget):
             a3 = Action(FI.DELETE, "删除此照片")
             a3.triggered.connect(lambda: self._delete_this(path))
             menu.addAction(a3)
+            menu.addSeparator()
+            a4 = Action(FI.SYNC, "重新框选")
+            a4.triggered.connect(self._refocus)
+            menu.addAction(a4)
         menu.exec_(self.mapToGlobal(pos))
 
     def _open_in_explorer(self, path):
@@ -347,6 +357,16 @@ class RankingCard(CardWidget):
         QTimer.singleShot(100, lambda: InfoBar.success(
             "已删除", f"已移至待删除: {os.path.basename(path)}",
             duration=2000, parent=self.window()))
+
+    def _refocus(self):
+        path = self.result.get('path', '')
+        if not path:
+            return
+        p = self.parent()
+        while p and not hasattr(p, 'refocusRequested'):
+            p = p.parent()
+        if p and hasattr(p, 'refocusRequested'):
+            p.refocusRequested.emit(path)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -451,6 +471,7 @@ class RankingPage(QFrame):
     addPhotosRequested = pyqtSignal()
     filesDropped = pyqtSignal(list)
     fileRemoved = pyqtSignal(str)
+    refocusRequested = pyqtSignal(str)
     _user_cols = 0  # 0=auto, >0=用户手动设置的全局列数
     _wheel_accum = 0  # 滚轮累积量，用于平滑步进
     _thumb_mode = 0  # 0=裁切, 1=原图, 2=原图+裁切（全部历史原图，排名裁切）
@@ -585,8 +606,10 @@ class RankingPage(QFrame):
         bw = max(300, self.scroll.viewport().width() if self.scroll.viewport() else 800)
         self._thumb_px = max(140, (bw - (cols - 1) * 12) // cols - 36)
         r0 = self.results[0]; self.top_lbl.setText(f"排名 · {n} 张 · 冠军: {r0['name']}")
+        batch_label = "手动框选" if (hasattr(self, 'batch') and self.batch and self.batch.manual_center) else None
         for idx, r in enumerate(self.results):
-            card = RankingCard(idx, r, self._thumb_px, self.results, use_full_thumb=RankingPage._thumb_mode == 1)
+            card = RankingCard(idx, r, self._thumb_px, self.results, use_full_thumb=RankingPage._thumb_mode == 1,
+                               batch_label=batch_label)
             card.clicked.connect(self._on_preview); card.orderChanged.connect(self._build_grid)
             self._cards.append(card); self.grid_layout.addWidget(card, idx // cols, idx % cols)
 
@@ -972,7 +995,7 @@ class AllBatchesPage(QFrame):
 # ═══════════════════════════════════════════════════════════════════════
 
 class ManualSelectDialog(FramelessDialog):
-    def __init__(self, image_path, all_paths=None, rgb=None, parent=None):
+    def __init__(self, image_path, all_paths=None, rgb=None, parent=None, fixed_size=None, center=None):
         super().__init__(parent)
 
         title_bar = MSFluentTitleBar(self)
@@ -1002,9 +1025,9 @@ class ManualSelectDialog(FramelessDialog):
         self._path_idx = self._paths.index(image_path) if image_path in self._paths else 0
         self._cur_path = image_path
         self._result = None
+        self._fixed_size = fixed_size
+        self._drag_ox = self._drag_oy = 0  # 拖动偏移量（固定尺寸模式）
         self._sx = self._sy = self._ex = self._ey = -1
-        self._ox = self._oy = 0
-        self._scale = 1.0
 
         rgb = self._load_img(image_path)
         self._img_data = rgb
@@ -1018,11 +1041,22 @@ class ManualSelectDialog(FramelessDialog):
         else:
             self.resize(1000, 700)
 
+        # 固定尺寸模式：在指定位置（或中心）预画选框
+        if fixed_size:
+            half = fixed_size // 2
+            if center and len(center) == 2:
+                cx, cy = int(center[0]), int(center[1])
+            else:
+                cx, cy = self._w // 2, self._h // 2
+            self._sx = max(0, cx - half)
+            self._sy = max(0, cy - half)
+            self._ex = min(self._w - 1, cx + half)
+            self._ey = min(self._h - 1, cy + half)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)  # 顶部边距为0
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        layout.addWidget(title_bar)  # 显式添加标题栏到布局
+        layout.addWidget(title_bar)
         self.view = QGraphicsView()
         self.view.setStyleSheet("border: none; background: transparent;")
         self.view.setDragMode(QGraphicsView.NoDrag)
@@ -1038,7 +1072,10 @@ class ManualSelectDialog(FramelessDialog):
         bar.setContentsMargins(8, 4, 8, 4)
         bar.setSpacing(8)
         bar.addStretch()
-        self._info = CaptionLabel("按住鼠标左键拖拽画出正方形框选区域")
+        if fixed_size:
+            self._info = CaptionLabel("拖拽移动框选区域（不可缩放）")
+        else:
+            self._info = CaptionLabel("按住鼠标左键拖拽画出正方形框选区域")
         bar.addWidget(self._info)
         if len(self._paths) > 1:
             next_btn = PushButton("使用下一张")
@@ -1053,6 +1090,8 @@ class ManualSelectDialog(FramelessDialog):
         bar.addStretch()
         layout.addLayout(bar)
         title_bar.raise_()
+        if fixed_size:
+            self._render_rect()
         self.view.mousePressEvent = self._press
         self.view.mouseMoveEvent = self._move
         self.view.mouseReleaseEvent = self._release
@@ -1079,19 +1118,42 @@ class ManualSelectDialog(FramelessDialog):
             x2, y2 = max(self._sx, self._ex), max(self._sy, self._ey)
             pen = QPen(QColor("#00ed64"), 6); self._scene.addRect(x1, y1, x2 - x1, y2 - y1, pen)
             side = max(abs(self._ex - self._sx), abs(self._ey - self._sy))
-            self._info.setText(f"正方形 {side}×{side} px · 滚轮缩放 · 点击确认")
+            if self._fixed_size:
+                self._info.setText(f"框选 {side}×{side} px · 拖拽移动 · 滚轮缩放")
+            else:
+                self._info.setText(f"正方形 {side}×{side} px · 滚轮缩放 · 点击确认")
 
     def _press(self, event):
         if event.button() == Qt.LeftButton:
-            self._sx, self._sy = self._to_img(event.pos()); self._ex, self._ey = self._sx, self._sy; self._render_rect()
+            if self._fixed_size and self._sx >= 0:
+                # 固定尺寸模式：记录拖拽偏移
+                mx, my = self._to_img(event.pos())
+                self._drag_ox = mx - self._sx
+                self._drag_oy = my - self._sy
+            else:
+                self._sx, self._sy = self._to_img(event.pos())
+                self._ex, self._ey = self._sx, self._sy
+                self._render_rect()
 
     def _move(self, event):
         if event.buttons() & Qt.LeftButton and self._sx >= 0:
-            self._ex, self._ey = self._to_img(event.pos())
-            dx, dy = self._ex - self._sx, self._ey - self._sy; side = max(abs(dx), abs(dy))
-            self._ex = self._sx + (side if dx >= 0 else -side); self._ey = self._sy + (side if dy >= 0 else -side)
-            self._ex = max(0, min(self._w - 1, self._ex)); self._ey = max(0, min(self._h - 1, self._ey)); self._render_rect()
-        QGraphicsView.mouseMoveEvent(self.view, event)  # 让 viewport 跟踪鼠标位置，AnchorUnderMouse 才能正确工作
+            if self._fixed_size:
+                mx, my = self._to_img(event.pos())
+                side = self._fixed_size
+                nx = mx - self._drag_ox
+                ny = my - self._drag_oy
+                # 限制在图像范围内
+                nx = max(0, min(self._w - side, nx))
+                ny = max(0, min(self._h - side, ny))
+                self._sx, self._sy = nx, ny
+                self._ex, self._ey = nx + side, ny + side
+                self._render_rect()
+            else:
+                self._ex, self._ey = self._to_img(event.pos())
+                dx, dy = self._ex - self._sx, self._ey - self._sy; side = max(abs(dx), abs(dy))
+                self._ex = self._sx + (side if dx >= 0 else -side); self._ey = self._sy + (side if dy >= 0 else -side)
+                self._ex = max(0, min(self._w - 1, self._ex)); self._ey = max(0, min(self._h - 1, self._ey)); self._render_rect()
+        QGraphicsView.mouseMoveEvent(self.view, event)
 
     def _release(self, event): pass
 
@@ -1106,8 +1168,17 @@ class ManualSelectDialog(FramelessDialog):
         rgb = self._load_img(self._cur_path); self._img_data = rgb; self._h, self._w, _ = rgb.shape
         qimg = QImage(rgb.data, self._w, self._h, self._w * 3, QImage.Format_RGB888).copy()
         self._pix = QPixmap.fromImage(qimg); self._scene.clear(); self._scene.addPixmap(self._pix)
-        self._scene.setSceneRect(0, 0, self._w, self._h); self._sx = self._sy = self._ex = self._ey = -1
+        self._scene.setSceneRect(0, 0, self._w, self._h)
+        if self._fixed_size:
+            half = self._fixed_size // 2
+            cx, cy = self._w // 2, self._h // 2
+            self._sx = max(0, cx - half); self._sy = max(0, cy - half)
+            self._ex = min(self._w - 1, cx + half); self._ey = min(self._h - 1, cy + half)
+        else:
+            self._sx = self._sy = self._ex = self._ey = -1
         self._zoomed = False; self.view.fitInView(self._scene.sceneRect(), Qt.KeepAspectRatio)
+        if self._fixed_size:
+            self._render_rect()
         self.setWindowTitle(f"框选比对区域 - {os.path.basename(self._cur_path)}")
 
     def resizeEvent(self, event):
@@ -1116,7 +1187,10 @@ class ManualSelectDialog(FramelessDialog):
             self.view.fitInView(self._scene.sceneRect(), Qt.KeepAspectRatio)
 
     def _on_confirm(self):
-        if self._sx >= 0 and max(abs(self._ex - self._sx), abs(self._ey - self._sy)) >= 10:
+        if self._fixed_size:
+            cx = (self._sx + self._ex) // 2; cy = (self._sy + self._ey) // 2
+            self._result = (cx, cy, self._fixed_size)
+        elif self._sx >= 0 and max(abs(self._ex - self._sx), abs(self._ey - self._sy)) >= 10:
             cx = (self._sx + self._ex) // 2; cy = (self._sy + self._ey) // 2
             side = max(abs(self._ex - self._sx), abs(self._ey - self._sy)); self._result = (cx, cy, side)
         self.accept()

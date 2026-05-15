@@ -9,12 +9,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 pip install numpy rawpy pillow PyQt5 PyQt-Fluent-Widgets
 
 # 运行程序（主版本）
-python picker_new.py
+python picker_main.py
 
 # 旧版（CustomTkinter，不再维护）
 python picker.py
 
-# 打包成独立 EXE
+# 快速打包（首次需运行完整命令生成本地 spec 文件）
+pyinstaller SharpnessPicker.spec
+
+# 完整打包命令（首次或修改 spec 后）
 pip install pyinstaller
 pyinstaller --onefile --windowed --name SharpnessPicker ^
   --collect-all qfluentwidgets ^
@@ -26,8 +29,9 @@ pyinstaller --onefile --windowed --name SharpnessPicker ^
   --strip ^
   --add-data "icon;icon" ^
   --add-data "audio;audio" ^
+  --add-data "exiftool-13.58_64;exiftool-13.58_64" ^
   --icon icon\SharpnessPicker.ico ^
-  picker_new.py
+  picker_main.py
 ```
 
 打包后的 EXE 在 `dist\SharpnessPicker.exe`，体积约 **68 MB**。
@@ -47,13 +51,15 @@ pyinstaller --onefile --windowed --name SharpnessPicker ^
 
 ### ExifTool 处理方式
 
-整个文件夹打包进 EXE
+整个 `exiftool-13.58_64/` 文件夹通过 `--add-data "exiftool-13.58_64;exiftool-13.58_64"` 打包进 EXE，
+运行时 PyInstaller 自解压到临时目录，`_find_exiftool()` 自动在临时目录下搜索 `exiftool(-k).exe`。
 
 ### 打包注意事项
 - `--onefile` 生成单个 EXE，首次启动稍慢（自解压）
 - `--windowed` 禁止控制台窗口（纯 GUI 模式），子进程（exiftool）加 `CREATE_NO_WINDOW` 也不闪现黑框
 - `--collect-all qfluentwidgets` 确保 Fluent 主题资源打包完整
 - `--add-data "audio;audio"` 打包自定义通知音效目录
+- `--add-data "exiftool-13.58_64;exiftool-13.58_64"` 打包 ExifTool 完整文件夹
 - `--strip` 去除调试符号可缩小体积 ~5%
 - `--exclude-module scipy matplotlib cv2` 排除无关大型库可减体积 ~50%
 
@@ -63,11 +69,11 @@ Windows 桌面工具，从同一场景拍摄的多张照片中自动挑选最清
 
 ## 代码架构
 
-主文件 `picker_new.py`（~2100 行），基于 PyQt5 + PyQt-Fluent-Widgets（Windows 11 Fluent Design）。
+主文件 `picker_main.py`（~2100 行），基于 PyQt5 + PyQt-Fluent-Widgets（Windows 11 Fluent Design）。
 
 ### RawSharpnessPicker（核心算法层）
 - `_exiftool_focus()` — 通过 ExifTool 读取索尼 MakerNote 对焦点坐标
-- `_grid_search_sharpest()` — 网格采样法（步长400, 样本150px）搜索最清晰区域（EXIF 读取失败的兜底）
+- `_full_image_sharpness()` — 全图 Laplacian 方差（整图清晰度模式的兜底）
 - `extract_focus_region()` — 裁剪对焦点周围正方形区域
 - `calculate_sharpness()` — Laplacian 方差计算（手写 3×3 numpy 核，带噪声阈值过滤）
 - `process_files()` — ThreadPoolExecutor 批量处理，每张图独立读取对焦点
@@ -105,7 +111,7 @@ Windows 桌面工具，从同一场景拍摄的多张照片中自动挑选最清
 
 ## 完成前必做
 
-- **语法检查**：每次修改后运行 `python -c "import py_compile; py_compile.compile('picker_new.py', doraise=True)"`
+- **语法检查**：每次修改后运行 `python -c "import py_compile; py_compile.compile('picker_main.py', doraise=True)"`
 - **导入检查**：确认 import 语句覆盖所有使用的符号
-- **实际运行**：修改 GUI 代码后必须 `python picker_new.py` 实测
+- **实际运行**：修改 GUI 代码后必须 `python picker_main.py` 实测
 - **不要声称完成**：除非已验证语法通过 + 无遗漏的 import 或变量引用
