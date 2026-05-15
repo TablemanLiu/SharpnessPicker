@@ -883,30 +883,17 @@ class MainWindow(MSFluentWindow):
             self._on_batch_selected(batch_id)
         InfoBar.success("完成", f"已重新框选: {os.path.basename(path)}", duration=2000, parent=self)
 
-    def _on_add_photos(self, batch_id):
+    def _add_new_files_to_batch(self, batch_id, supported):
+        """通用：去重、处理、更新排名"""
         b = self._bm.get(batch_id)
-        if not b or b.status == 'processing':
-            InfoBar.warning("提示", "批次正在处理中", duration=2000, parent=self)
-            return
-        files, _ = QFileDialog.getOpenFileNames(self, "选择要追加的照片", "",
-            "所有支持格式 (*.jpg *.jpeg *.png *.arw *.cr2 *.nef *.raf *.dng);;JPEG (*.jpg *.jpeg);;PNG (*.png);;RAW (*.arw *.cr2 *.nef *.raf *.dng);;所有文件 (*.*)")
-        if not files:
-            return
-        supported = [f for f in files if any(f.lower().endswith(e) for e in
-            ('.jpg', '.jpeg', '.png', '.arw', '.cr2', '.nef', '.raf', '.dng'))]
-        if not supported:
-            InfoBar.warning("提示", "无支持格式", duration=2000, parent=self)
-            return
-        # 去重：统一路径分隔符后比较
+        if not b: return
         existing = set(os.path.normpath(f) for f in b.files)
         new_files = [f for f in supported if os.path.normpath(f) not in existing]
         if not new_files:
             InfoBar.info("提示", "选择的照片已在批次中", duration=2000, parent=self)
             return
         new_files = [os.path.normpath(f) for f in new_files]
-        b.files.extend(new_files)
-        b.kept = False
-        # 只处理新增的照片
+        b.files.extend(new_files); b.kept = False
         old_results = list(b.results)
         picker = RawSharpnessPicker()
         detect_mode = 0 if self._detect_card.comboBox.currentIndex() == 1 else 1
@@ -931,6 +918,22 @@ class MainWindow(MSFluentWindow):
         self.all_batches_page.refresh()
         InfoBar.success("完成", f"已追加 {len(new_files)} 张照片", duration=3000, parent=self)
 
+    def _on_add_photos(self, batch_id):
+        b = self._bm.get(batch_id)
+        if not b or b.status == 'processing':
+            InfoBar.warning("提示", "批次正在处理中", duration=2000, parent=self)
+            return
+        files, _ = QFileDialog.getOpenFileNames(self, "选择要追加的照片", "",
+            "所有支持格式 (*.jpg *.jpeg *.png *.arw *.cr2 *.nef *.raf *.dng);;JPEG (*.jpg *.jpeg);;PNG (*.png);;RAW (*.arw *.cr2 *.nef *.raf *.dng);;所有文件 (*.*)")
+        if not files:
+            return
+        supported = [f for f in files if any(f.lower().endswith(e) for e in
+            ('.jpg', '.jpeg', '.png', '.arw', '.cr2', '.nef', '.raf', '.dng'))]
+        if not supported:
+            InfoBar.warning("提示", "无支持格式", duration=2000, parent=self)
+            return
+        self._add_new_files_to_batch(batch_id, supported)
+
     def _on_add_photos_files(self, batch_id, files):
         b = self._bm.get(batch_id)
         if not b or b.status == 'processing':
@@ -941,39 +944,7 @@ class MainWindow(MSFluentWindow):
         if not supported:
             InfoBar.warning("提示", "无支持格式", duration=2000, parent=self)
             return
-        # 去重：统一路径分隔符后比较
-        existing = set(os.path.normpath(f) for f in b.files)
-        new_files = [f for f in supported if os.path.normpath(f) not in existing]
-        if not new_files:
-            InfoBar.info("提示", "选择的照片已在批次中", duration=2000, parent=self)
-            return
-        new_files = [os.path.normpath(f) for f in new_files]
-        b.files.extend(new_files)
-        b.kept = False
-        # 只处理新增的照片
-        old_results = list(b.results)
-        picker = RawSharpnessPicker()
-        detect_mode = 0 if self._detect_card.comboBox.currentIndex() == 1 else 1
-        use_exif = not self._no_exif_card.switchButton.isChecked()
-        dnm = self._denoise_card.comboBox.currentIndex()
-        dns = self._denoise_strength_card.slider.value()
-        iso_a = self._iso_denoise_card.switchButton.isChecked()
-        iso_t = self._iso_threshold_card.slider.value()
-        new_results = picker.process_files(new_files, crop_size=b.crop_size,
-                                            manual_center=b.manual_center,
-                                            max_workers=int(self._workers_card.comboBox.currentText()),
-                                            detect_mode=detect_mode, use_exif=use_exif,
-                                            denoise_mode=dnm, denoise_strength=dns,
-                    iso_auto=iso_a, iso_threshold=iso_t)
-        all_results = old_results + new_results
-        all_results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
-        b.results = all_results; b.picker.results = all_results
-        b.status = "done"
-        if batch_id in self._batch_pages:
-            _, ranking = self._batch_pages[batch_id]
-            ranking.set_results(all_results)
-        self.all_batches_page.refresh()
-        InfoBar.success("完成", f"已追加 {len(new_files)} 张照片", duration=3000, parent=self)
+        self._add_new_files_to_batch(batch_id, supported)
 
     def _on_keep_batch(self, batch_id):
         b = self._bm.get(batch_id)
