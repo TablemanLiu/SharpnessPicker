@@ -98,7 +98,7 @@ class FullPreviewDialog(FramelessDialog):
         title_bar.minBtn.setDisabled(True)
         title_bar.setDoubleClickEnabled(False)
         self.setTitleBar(title_bar)
-        self.setWindowTitle(f"预览 - {os.path.basename(image_path)}")
+        self.setWindowTitle("图片预览")
         self._fp = focus_point; self._cs = crop_size; self._zf = False
 
         self._paths = all_paths or []
@@ -149,7 +149,7 @@ class FullPreviewDialog(FramelessDialog):
         layout.addWidget(self._view_container)
 
         # ── 左右导航箭头 ──
-        _nav = "QPushButton { border: none; } QPushButton:hover { color: #00ed64; }"
+        _nav = "QPushButton { border: none; } QPushButton:hover { color: #00ed64; border-radius: 12px; background: rgba(0,0,0,30%); }"
 
         def _mk_nav(icon, cb):
             b = QPushButton(self); b.setIcon(icon.icon())
@@ -228,7 +228,16 @@ class FullPreviewDialog(FramelessDialog):
             pen = QPen(QColor("#00ed64"), 2); pen.setStyle(Qt.DashLine)
             scene.addRect(x1, y1, x2 - x1, y2 - y1, pen)
             self._zf = False
-            QTimer.singleShot(0, lambda v=view, s=scene: v.fitInView(s.sceneRect(), Qt.KeepAspectRatio))
+            # 对比模式下同步另一侧的缩放状态
+            other = None
+            if self._compare:
+                other = self._right_view if view is self.view else self.view
+            if other and other.isVisible() and not other.transform().isIdentity():
+                view.setTransform(other.transform())
+                view.horizontalScrollBar().setValue(other.horizontalScrollBar().value())
+                view.verticalScrollBar().setValue(other.verticalScrollBar().value())
+            else:
+                QTimer.singleShot(0, lambda v=view, s=scene: v.fitInView(s.sceneRect(), Qt.KeepAspectRatio))
 
     def _set_labels(self):
         if self._paths:
@@ -249,9 +258,7 @@ class FullPreviewDialog(FramelessDialog):
         self._load_side(self._scene, self.view, self._left_idx, self._fp, self._cs)
         self._update_nav_btns()
         self._set_labels()
-        self.setWindowTitle(
-            f"预览 - {os.path.basename(self._paths[self._left_idx])} ({self._left_idx + 1}/{len(self._paths)})"
-            if self._paths else "预览")
+        self.setWindowTitle("图片预览")
 
     def _load_right(self):
         if not self._compare: return
@@ -283,16 +290,12 @@ class FullPreviewDialog(FramelessDialog):
     def _prev(self):
         if self._left_idx > 0:
             self._left_idx -= 1
-            self._right_idx = max(self._right_idx - 1, 1)
             self._load_current()
-            if self._compare: self._load_right()
 
     def _next(self):
         if self._left_idx < len(self._paths) - 1:
             self._left_idx += 1
-            self._right_idx = min(self._right_idx + 1, len(self._paths) - 1)
             self._load_current()
-            if self._compare: self._load_right()
 
     def _rprev(self):
         if self._right_idx > 0:
