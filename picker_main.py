@@ -83,6 +83,13 @@ class MainWindow(MSFluentWindow):
         self._setup_pages()
         self.navigationInterface.setCurrentItem(self.dashboard_page.objectName())
 
+    def _update_batch_nav_arrows(self):
+        show = len(self._bm.order) > 3
+        if hasattr(self, '_nav_prev') and self._nav_prev:
+            self._nav_prev.setVisible(show)
+        if hasattr(self, '_nav_next') and self._nav_next:
+            self._nav_next.setVisible(show)
+
     def _setup_navigation(self):
         nav = self.navigationInterface
 
@@ -97,6 +104,14 @@ class MainWindow(MSFluentWindow):
         self.all_batches_page.keepAllRequested.connect(self._on_keep_all_batches)
         self.all_batches_page.clearAllRequested.connect(self._on_clear_all_batches)
         self.all_batches_page.mergeRequested.connect(self._on_merge_batches)
+
+        # 侧边栏上下箭头
+        self._nav_prev = nav.addItem("_prev_batch", FI.CARE_UP_SOLID,"上一组", lambda: self._on_nav_batch(-1),
+                                     NavigationItemPosition.TOP)
+        self._nav_next = nav.addItem("_next_batch", FI.CARE_DOWN_SOLID, "下一组", lambda: self._on_nav_batch(1),
+                                     NavigationItemPosition.BOTTOM)
+        self._nav_prev.setVisible(False)
+        self._nav_next.setVisible(False)
 
         # BOTTOM: Settings, About, Help
         self.settings_page = QFrame(); self.settings_page.setObjectName("settings")
@@ -410,9 +425,7 @@ class MainWindow(MSFluentWindow):
         nav_name = f"{len(b.files)} 张" if b else name
         self.addSubInterface(page, FI.PHOTO, nav_name, position=NavigationItemPosition.SCROLL)
         self._batch_pages[batch_id] = (page, ranking)
-
-    # _update_batch_nav_name 已移除（空方法） 动态更新导航项文本在 FluentWindow 中暂无简单 API，通过重建实现
-        # 状态通过 AllBatchesPage 体现
+        self._update_batch_nav_arrows()
 
     def _on_new_batch(self, files):
         supported = [f for f in files if any(f.lower().endswith(e) for e in
@@ -763,6 +776,7 @@ class MainWindow(MSFluentWindow):
     def _on_batch_selected(self, batch_id):
         if getattr(self, '_suppress_batch_switch', False):
             return
+        self._current_batch_id = batch_id
         if batch_id in self._batch_pages:
             page, ranking = self._batch_pages[batch_id]
             self.switchTo(page)
@@ -1002,6 +1016,7 @@ class MainWindow(MSFluentWindow):
             page, _ = self._batch_pages.pop(batch_id)
             self.removeInterface(page)
         self.all_batches_page.refresh()
+        self._update_batch_nav_arrows()
         InfoBar.success("完成", "已清除此组图", duration=2000, parent=self)
 
     def _on_merge_batches(self, selected):
@@ -1068,6 +1083,24 @@ class MainWindow(MSFluentWindow):
         else:
             InfoBar.warning("提示", "无可处理的批次", duration=2000, parent=self)
 
+    def _on_nav_batch(self, direction):
+        order = self._bm.order
+        if not order or not self._batch_pages:
+            return
+        # 从当前可见页面反查 batch_id
+        current = None
+        cur_page = self.stackedWidget.currentWidget()
+        for bid, (page, _) in self._batch_pages.items():
+            if page is cur_page:
+                current = bid
+                break
+        if current is None or current not in order:
+            current = order[0] if direction > 0 else order[-1]
+        idx = order.index(current)
+        new_idx = max(0, min(len(order) - 1, idx + direction))
+        if new_idx != idx:
+            self._on_batch_selected(order[new_idx])
+
     def _on_clear_all_batches(self):
         count = len(self._bm.order)
         if count == 0:
@@ -1087,6 +1120,7 @@ class MainWindow(MSFluentWindow):
                 self.removeInterface(page)
                 del self._batch_pages[bid]
         self.all_batches_page.refresh()
+        self._update_batch_nav_arrows()
         msg = f"已清除 {count - skipped} 个批次"
         if skipped:
             msg += f"，{skipped} 个处理中被跳过"
@@ -1211,6 +1245,8 @@ def main():
     window._settings = settings  # 传递设置给窗口
     window.show()
     QShortcut(QKeySequence("Ctrl+Shift+D"), window).activated.connect(_toggle)
+    QShortcut(QKeySequence("Ctrl+Up"), window).activated.connect(lambda: window._on_nav_batch(-1))
+    QShortcut(QKeySequence("Ctrl+Down"), window).activated.connect(lambda: window._on_nav_batch(1))
 
     # 应用保存的主题
     theme_idx = {'dark': 0, 'light': 1, 'auto': 2}.get(theme_str, 2)

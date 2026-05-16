@@ -12,7 +12,7 @@ except ImportError:
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QStackedWidget, QFrame, QLabel, QFileDialog, QPushButton,
-    QGraphicsView, QGraphicsScene, QDialog, QScrollArea, QComboBox
+    QGraphicsView, QGraphicsScene, QDialog, QScrollArea, QComboBox, QSplitter
 )
 from PyQt5.QtCore import (
     Qt, pyqtSignal, QThread, QTimer, QMimeData, QPoint, QSize, QRect, QRectF, QEvent
@@ -36,8 +36,59 @@ from picker_core import (_load_thumb_fast, region_to_pixmap,
     base64_to_region, load_image_rgb,
 )
 from picker_models import _batches_dir, load_batch_results
+
+# ── LRU 全分辨率图片缓存（线程安全，2GB 上限） ──
+_full_res_cache = {}
+_full_res_size = 0
+_FULL_RES_MAX = 2 * 1024 * 1024 * 1024
+_full_res_lock = threading.Lock()
+_full_res_stop = threading.Event()
+
+def _cache_get(path):
+    with _full_res_lock:
+        return _full_res_cache.get(path)
+
+def _cache_put(path, img):
+    global _full_res_size
+    sz = img.width() * img.height() * 3
+    with _full_res_lock:
+        if path in _full_res_cache:
+            return
+        _full_res_cache[path] = img
+        _full_res_size += sz
+        while _full_res_size > _FULL_RES_MAX and len(_full_res_cache) > 1:
+            k, v = next(iter(_full_res_cache.items()))
+            _full_res_size -= v.width() * v.height() * 3
+            del _full_res_cache[k]
+
+def _cache_full():
+    with _full_res_lock:
+        return _full_res_size >= _FULL_RES_MAX
+
+def _start_preload_thread(paths):
+    """后台 daemon 线程：逐张解码存入 LRU 缓存，满 2GB 自动退出"""
+    import traceback
+    _full_res_stop.clear()
+    def _run():
+        from picker_core import load_image_rgb
+        for p in paths:
+            if _full_res_stop.is_set() or _cache_full():
+                break
+            if _cache_get(p) is not None:
+                continue
+            try:
+                rgb = load_image_rgb(p)
+                if rgb is not None:
+                    h, w = rgb.shape[:2]
+                    img = QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888).copy()
+                    _cache_put(p, img)
+            except Exception:
+                pass
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    return t
 class FullPreviewDialog(FramelessDialog):
-    def __init__(self, image_path, focus_point=(0, 0), crop_size=600, parent=None):
+    def __init__(self, image_path, focus_point=(0, 0), crop_size=600, parent=None, all_paths=None, results=None):
         super().__init__(parent)
         title_bar = MSFluentTitleBar(self)
         title_bar.setFixedHeight(35)
@@ -48,7 +99,16 @@ class FullPreviewDialog(FramelessDialog):
         title_bar.setDoubleClickEnabled(False)
         self.setTitleBar(title_bar)
         self.setWindowTitle(f"预览 - {os.path.basename(image_path)}")
-        self._fp = focus_point; self._cs = crop_size
+        self._fp = focus_point; self._cs = crop_size; self._zf = False
+
+        self._paths = all_paths or []
+        self._results = results
+        self._left_idx = 0
+        self._right_idx = 1
+        self._compare = False  # 对比模式
+        self._syncing = False
+        if self._paths and image_path in self._paths:
+            self._left_idx = self._paths.index(image_path)
 
         is_mica = True
         if parent and hasattr(parent.window(), "is_mica_enabled"):
@@ -67,28 +127,49 @@ class FullPreviewDialog(FramelessDialog):
             self.resize(1200, 800)
 
         layout = QVBoxLayout(self); layout.setContentsMargins(0, 35, 0, 0); layout.setSpacing(0)
+
+        # ── 左右两个视图 ──
+        _vs = "border: none; background: transparent;"
         self.view = QGraphicsView()
-        self.view.setStyleSheet("border: none; background: transparent;")
-        self.view.setDragMode(QGraphicsView.ScrollHandDrag)
-        self.view.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
-        layout.addWidget(self.view)
+        self.view.setStyleSheet(_vs); self.view.setDragMode(QGraphicsView.ScrollHandDrag)
+        self.view.setTransformationAnchor(QGraphicsView.AnchorViewCenter)
         self._scene = QGraphicsScene(self); self.view.setScene(self._scene)
-        if not os.path.exists(image_path):
-            self._img_loaded = False
-            t = self._scene.addText("📁 文件已移动或删除\n无法预览")
-            if t: t.setFont(QFont("Segoe UI", 20))
-        else:
-            img = self._load_image(image_path)
-            self._img_loaded = img is not None
-            if self._img_loaded:
-                self._pix = QPixmap.fromImage(img)
-                self._scene.addPixmap(self._pix)
-                self._scene.setSceneRect(QRectF(self._pix.rect()))
-                self._draw_crop_indicator()
-                QTimer.singleShot(0, lambda: self.view.fitInView(self._scene.sceneRect(), Qt.KeepAspectRatio))
-            else:
-                t = self._scene.addText("无法加载图片\n文件格式不支持或已损坏")
-                if t: t.setFont(QFont("Segoe UI", 20))
+
+        self._right_view = QGraphicsView()
+        self._right_view.setStyleSheet(_vs); self._right_view.setDragMode(QGraphicsView.ScrollHandDrag)
+        self._right_view.setTransformationAnchor(QGraphicsView.AnchorViewCenter)
+        self._right_scene = QGraphicsScene(self); self._right_view.setScene(self._right_scene)
+        self._right_view.hide()
+
+        self._view_container = QWidget()
+        self._container_layout = QHBoxLayout(self._view_container)
+        self._container_layout.setContentsMargins(0, 0, 0, 0)
+        self._container_layout.setSpacing(4)
+        self._container_layout.addWidget(self.view)
+        layout.addWidget(self._view_container)
+
+        # ── 左右导航箭头 ──
+        _nav = "QPushButton { border: none; } QPushButton:hover { color: #00ed64; }"
+
+        def _mk_nav(icon, cb):
+            b = QPushButton(self); b.setIcon(icon.icon())
+            b.setFixedSize(60, 100); b.setStyleSheet(_nav); b.clicked.connect(cb); return b
+
+        self._prev_btn = _mk_nav(FI.CARE_LEFT_SOLID, self._prev)
+        self._next_btn = _mk_nav(FI.CARE_RIGHT_SOLID, self._next)
+        self._prev_btn.raise_(); self._next_btn.raise_()
+        # 右侧箭头（对比模式使用）
+        self._rprev_btn = _mk_nav(FI.CARE_LEFT_SOLID, self._rprev)
+        self._rnext_btn = _mk_nav(FI.CARE_RIGHT_SOLID, self._rnext)
+        self._rprev_btn.hide(); self._rnext_btn.hide()
+        self._rprev_btn.raise_(); self._rnext_btn.raise_()
+        # 文件名标签
+        _fs = "color: white; font-size: 13px; padding: 4px 10px; background: rgba(0,0,0,40%); border-radius: 4px;"
+        self._left_lbl = CaptionLabel("", self); self._left_lbl.setStyleSheet(_fs); self._left_lbl.raise_()
+        self._right_lbl = CaptionLabel("", self); self._right_lbl.setStyleSheet(_fs); self._right_lbl.hide()
+
+        # ── 底部按钮栏 ──
+        self._load_current()
         bar = QHBoxLayout(); bar.setContentsMargins(8, 4, 8, 4); bar.setSpacing(8)
         self._mode = "fit"
         bar.addStretch()
@@ -97,13 +178,165 @@ class FullPreviewDialog(FramelessDialog):
         self._btn_crop = PushButton("裁切处")
         self._btn_crop.clicked.connect(lambda: self._zoom("crop")); bar.addWidget(self._btn_crop)
         self._update_zoom_btns()
+        self._btn_compare = TogglePushButton("对比", self)
+        self._btn_compare.toggled.connect(self._toggle_compare)
+        bar.addWidget(self._btn_compare)
         bar.addWidget(CaptionLabel("滚轮缩放 · 拖拽平移 · ESC 关闭"))
         bar.addStretch(); layout.addLayout(bar)
-        self.view.wheelEvent = self._wheel_zoom
-        title_bar.raise_()  # 确保标题栏在最顶层
 
-    def _wheel_zoom(self, event):
-        self.view.scale(*(1.15 if event.angleDelta().y() > 0 else 0.87 for _ in range(2)))
+        self.view.wheelEvent = lambda e: self._wheel_zoom(e, self.view)
+        self._right_view.wheelEvent = lambda e: self._wheel_zoom(e, self._right_view)
+        self.view.horizontalScrollBar().valueChanged.connect(self._on_scroll)
+        self.view.verticalScrollBar().valueChanged.connect(self._on_scroll)
+        self._right_view.horizontalScrollBar().valueChanged.connect(self._on_scroll)
+        self._right_view.verticalScrollBar().valueChanged.connect(self._on_scroll)
+        title_bar.raise_()
+
+    def _toggle_compare(self, checked):
+        self._compare = checked
+        self._rprev_btn.setVisible(checked)
+        self._rnext_btn.setVisible(checked)
+        self._right_lbl.setVisible(checked)
+        if checked:
+            self._right_idx = min(self._left_idx + 1, len(self._paths) - 1)
+            self._container_layout.addWidget(self._right_view)
+            self._container_layout.setStretch(0, 1)
+            self._container_layout.setStretch(1, 1)
+            self._right_view.show()
+            self._load_right()
+        else:
+            self._container_layout.removeWidget(self._right_view)
+            self._right_view.hide()
+        self._load_current()
+
+    def _load_side(self, scene, view, idx, fp, cs):
+        scene.clear()
+        path = self._paths[idx] if self._paths and 0 <= idx < len(self._paths) else ''
+        if not path or not os.path.exists(path):
+            t = scene.addText("📁 文件已移动或删除\n无法预览")
+            if t: t.setFont(QFont("Segoe UI", 20))
+            return
+        img = _cache_get(path) or self._load_image(path)
+        if img:
+            pix = QPixmap.fromImage(img)
+            scene.addPixmap(pix)
+            scene.setSceneRect(QRectF(pix.rect()))
+            # 绘制裁切指示框
+            fx, fy = fp; half = cs // 2; pw, ph = pix.width(), pix.height()
+            x1, y1 = max(0, fx - half), max(0, fy - half)
+            x2, y2 = min(pw, fx + half), min(ph, fy + half)
+            pen = QPen(QColor("#00ed64"), 2); pen.setStyle(Qt.DashLine)
+            scene.addRect(x1, y1, x2 - x1, y2 - y1, pen)
+            self._zf = False
+            QTimer.singleShot(0, lambda v=view, s=scene: v.fitInView(s.sceneRect(), Qt.KeepAspectRatio))
+
+    def _set_labels(self):
+        if self._paths:
+            self._left_lbl.setText(os.path.basename(self._paths[self._left_idx]))
+            self._left_lbl.adjustSize()
+            self._left_lbl.move(14, 42)
+            if self._compare and self._right_idx < len(self._paths):
+                self._right_lbl.setText(os.path.basename(self._paths[self._right_idx]))
+                self._right_lbl.adjustSize()
+                self._right_lbl.move(self.width() // 2 + 14, 42)
+
+    def _load_current(self):
+        self._cs = 600; self._fp = (0, 0)
+        if self._results and self._left_idx < len(self._results):
+            r = self._results[self._left_idx]
+            self._fp = r.get('focus_point', (0, 0))
+            self._cs = r.get('crop_size', 600)
+        self._load_side(self._scene, self.view, self._left_idx, self._fp, self._cs)
+        self._update_nav_btns()
+        self._set_labels()
+        self.setWindowTitle(
+            f"预览 - {os.path.basename(self._paths[self._left_idx])} ({self._left_idx + 1}/{len(self._paths)})"
+            if self._paths else "预览")
+
+    def _load_right(self):
+        if not self._compare: return
+        fp = self._fp; cs = self._cs
+        if self._results and self._right_idx < len(self._results):
+            r = self._results[self._right_idx]
+            fp = r.get('focus_point', (0, 0))
+            cs = r.get('crop_size', 600)
+        self._load_side(self._right_scene, self._right_view, self._right_idx, fp, cs)
+        self._update_nav_btns()
+        self._set_labels()
+
+    def _update_nav_btns(self):
+        self._prev_btn.setVisible(0 < self._left_idx)
+        self._next_btn.setVisible(self._left_idx < len(self._paths) - 1)
+        self._rprev_btn.setVisible(self._compare and self._right_idx > 0)
+        self._rnext_btn.setVisible(self._compare and self._right_idx < len(self._paths) - 1)
+        y = self.height() // 2 - 50
+        if self._compare:
+            hw = self.width() // 2
+            self._prev_btn.move(10, y)
+            self._next_btn.move(hw - 70, y)
+            self._rprev_btn.move(hw + 10, y)
+            self._rnext_btn.move(self.width() - 70, y)
+        else:
+            self._prev_btn.move(10, y)
+            self._next_btn.move(self.width() - 70, y)
+
+    def _prev(self):
+        if self._left_idx > 0:
+            self._left_idx -= 1
+            self._right_idx = max(self._right_idx - 1, 1)
+            self._load_current()
+            if self._compare: self._load_right()
+
+    def _next(self):
+        if self._left_idx < len(self._paths) - 1:
+            self._left_idx += 1
+            self._right_idx = min(self._right_idx + 1, len(self._paths) - 1)
+            self._load_current()
+            if self._compare: self._load_right()
+
+    def _rprev(self):
+        if self._right_idx > 0:
+            self._right_idx -= 1
+            self._load_right()
+
+    def _rnext(self):
+        if self._right_idx < len(self._paths) - 1:
+            self._right_idx += 1
+            self._load_right()
+
+    def _wheel_zoom(self, event, source):
+        factor = 1.15 if event.angleDelta().y() > 0 else 0.87
+        old_pos = source.mapToScene(event.pos())
+        source.scale(factor, factor)
+        # 修正偏移：将缩放前的场景坐标保持回鼠标位置
+        new_pos = source.mapFromScene(old_pos)
+        delta = event.pos() - new_pos
+        source.horizontalScrollBar().setValue(
+            source.horizontalScrollBar().value() - delta.x())
+        source.verticalScrollBar().setValue(
+            source.verticalScrollBar().value() - delta.y())
+        if self._compare:
+            target = self._right_view if source is self.view else self.view
+            target.setTransform(source.transform())
+            tc = target.mapFromScene(old_pos)
+            tdelta = event.pos() - tc
+            target.horizontalScrollBar().setValue(
+                target.horizontalScrollBar().value() - tdelta.x())
+            target.verticalScrollBar().setValue(
+                target.verticalScrollBar().value() - tdelta.y())
+
+    def _on_scroll(self):
+        if self._syncing or not self._compare:
+            return
+        self._syncing = True
+        # 左→右或右→左同步
+        if self.sender() in (self.view.horizontalScrollBar(), self.view.verticalScrollBar()):
+            self._right_view.horizontalScrollBar().setValue(self.view.horizontalScrollBar().value())
+            self._right_view.verticalScrollBar().setValue(self.view.verticalScrollBar().value())
+        else:
+            self.view.horizontalScrollBar().setValue(self._right_view.horizontalScrollBar().value())
+            self.view.verticalScrollBar().setValue(self._right_view.verticalScrollBar().value())
+        self._syncing = False
 
     def _load_image(self, image_path):
         try:
@@ -122,7 +355,9 @@ class FullPreviewDialog(FramelessDialog):
                     pass
                 rgb = np.array(pil.convert('RGB'))
             self._img_data = rgb; h, w, c = rgb.shape
-            return QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888).copy()
+            qimg = QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888).copy()
+            _cache_put(image_path, qimg)
+            return qimg
         except Exception: return None
 
     def _draw_crop_indicator(self):
@@ -143,15 +378,21 @@ class FullPreviewDialog(FramelessDialog):
 
     def _zoom(self, mode):
         self._mode = mode
-        if mode == "fit":
-            self.view.fitInView(self._scene.sceneRect(), Qt.KeepAspectRatio)
-        else:
-            fx, fy = self._fp; half = max(self._cs // 2, 200)
-            h, w = self._pix.height(), self._pix.width()
-            rect = QRectF(max(0, fx - half), max(0, fy - half),
-                         min(w, fx + half) - max(0, fx - half),
-                         min(h, fy + half) - max(0, fy - half))
-            self.view.fitInView(rect, Qt.KeepAspectRatio)
+        views = [(self.view, self._scene)]
+        if self._compare:
+            views.append((self._right_view, self._right_scene))
+        for v, s in views:
+            if mode == "fit":
+                v.fitInView(s.sceneRect(), Qt.KeepAspectRatio)
+            else:
+                fx, fy = self._fp; half = max(self._cs // 2, 200)
+                # 取左侧图像的尺寸
+                h = s.sceneRect().height()
+                w = s.sceneRect().width()
+                rect = QRectF(max(0, fx - half), max(0, fy - half),
+                             min(w, fx + half) - max(0, fx - half),
+                             min(h, fy + half) - max(0, fy - half))
+                v.fitInView(rect, Qt.KeepAspectRatio)
         self._update_zoom_btns()
 
 
@@ -535,6 +776,13 @@ class RankingPage(QFrame):
     def set_results(self, results):
         self.results = results; self._cols = self._auto_cols(); self._build_grid()
         self._update_keep_btn()
+        self._trigger_preload()
+
+    def _trigger_preload(self):
+        paths = [r['path'] for r in self.results if os.path.exists(r.get('path', ''))]
+        if paths:
+            _full_res_stop.set()          # 停掉旧线程
+            _start_preload_thread(paths)  # 启动新线程
 
     def _toggle_exif(self, checked):
         RankingPage._show_exif = checked
@@ -598,6 +846,14 @@ class RankingPage(QFrame):
     def _build_grid(self):
         if not self.results: return
         n = len(self.results); cols = self._cols
+        # 重建前从 grid layout 读取当前 widget 顺序，同步 self.results
+        visual = []
+        for i in range(self.grid_layout.count()):
+            item = self.grid_layout.itemAt(i)
+            if item and item.widget() and hasattr(item.widget(), 'idx'):
+                visual.append(item.widget().idx)
+        if len(visual) == n and any(visual[i] != i for i in range(n)):
+            self.results[:] = [self.results[idx] for idx in visual]
         for c in self._cards: c.setParent(None)
         self._cards.clear()
         while self.grid_layout.count():
@@ -614,7 +870,10 @@ class RankingPage(QFrame):
             self._cards.append(card); self.grid_layout.addWidget(card, idx // cols, idx % cols)
 
     def _on_preview(self, idx):
-        r = self.results[idx]; FullPreviewDialog(r['path'], r['focus_point'], r.get('crop_size', 600), self).exec_()
+        r = self.results[idx]
+        paths = [res['path'] for res in self.results]
+        FullPreviewDialog(r['path'], r['focus_point'], r.get('crop_size', 600), self,
+                          all_paths=paths, results=self.results).exec_()
 
     def wheelEvent(self, event):
         if event.modifiers() & Qt.ControlModifier:
@@ -1097,7 +1356,14 @@ class ManualSelectDialog(FramelessDialog):
             import rawpy
             with rawpy.imread(path) as raw:
                 return raw.postprocess(use_camera_wb=True, half_size=False, output_bps=8)
-        return np.array(PILImage.open(path).convert('RGB'))
+        pil = PILImage.open(path)
+        try:
+            from PIL import ImageOps
+            transposed = ImageOps.exif_transpose(pil)
+            if transposed is not None: pil = transposed
+        except Exception:
+            pass
+        return np.array(pil.convert('RGB'))
 
     def _to_img(self, pt):
         sp = self.view.mapToScene(pt)
