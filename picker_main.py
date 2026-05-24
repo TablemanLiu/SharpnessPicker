@@ -116,6 +116,10 @@ class MainWindow(FluentWindowBase):
         """主线程安全地更新扫描进度"""
         self._dash.scanning_lbl.setText(f"处理组: {done}/{n}")
         self._dash.set_progress(done, n, '')
+        if done == -1:
+            if hasattr(self, '_start_phase2_after_ph1'):
+                self._start_phase2_after_ph1()
+            return
         if done >= n:
             self._dash.set_processing(False)
             print(f"[计时] 文件夹扫描处理完成: {time.time() - self._folder_start_t:.2f} 秒")
@@ -855,43 +859,51 @@ class MainWindow(FluentWindowBase):
             with _ph1_lock:
                 _align_refs[idx] = _ref_t
         from concurrent.futures import ThreadPoolExecutor as TPool
-        _ph1_pool = TPool(max_workers=min(mw, len(valid)))
+        _ph1_n_done = [0]
+        _ph1_total = len(valid)
+        _ph1_pool = TPool(max_workers=min(mw, _ph1_total))
+        _ph1_lock2 = threading.Lock()
+        def _start_phase2():
+            _n_done = [0]
+            def _process_one_group(idx, group):
+                _ref, _ref_path = _align_refs.get(idx, (None, None))
+                picker = RawSharpnessPicker()
+                results = picker.process_files(group, crop_size=crop, max_workers=mw,
+                    detect_mode=detect_mode, use_exif=use_exif,
+                    denoise_mode=dnm, denoise_strength=dns,
+                    iso_auto=iso_a, iso_threshold=iso_t,
+                    align_ref=_ref, align_ref_path=_ref_path,
+                    et_cache=_et_cache)
+                results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
+                return (idx, results)
+            def _on_group_complete(fut):
+                try:
+                    idx, results = fut.result()
+                    with self._group_results_lock:
+                        self._group_results[idx] = results
+                        _n_done[0] += 1
+                        done = _n_done[0]
+                    self._scan_group_done.emit(done, n_groups)
+                except Exception as e:
+                    print(f"[错误] 组处理失败: {e}")
+            from concurrent.futures import ThreadPoolExecutor
+            _concurrent = min(mw, n_groups, 4)
+            pool = ThreadPoolExecutor(max_workers=_concurrent)
+            for idx, group in enumerate(valid):
+                fut = pool.submit(_process_one_group, idx, group)
+                fut.add_done_callback(_on_group_complete)
+            pool.shutdown(wait=False)
+
+        def _on_ph1_done(fut):
+            with _ph1_lock2:
+                _ph1_n_done[0] += 1
+                if _ph1_n_done[0] >= _ph1_total:
+                    self._scan_group_done.emit(-1, _ph1_total)
+        self._start_phase2_after_ph1 = _start_phase2
         for idx, group in enumerate(valid):
-            _ph1_pool.submit(_phase1_group, idx, group)
-        _ph1_pool.shutdown(wait=True)
-
-        # Phase 2: 嵌套线程池（外层并发组，组内 process_files 并发照片）
-        _n_done = [0]
-        def _process_one_group(idx, group):
-            _ref, _ref_path = _align_refs.get(idx, (None, None))
-            picker = RawSharpnessPicker()
-            results = picker.process_files(group, crop_size=crop, max_workers=mw,
-                detect_mode=detect_mode, use_exif=use_exif,
-                denoise_mode=dnm, denoise_strength=dns,
-                iso_auto=iso_a, iso_threshold=iso_t,
-                align_ref=_ref, align_ref_path=_ref_path,
-                et_cache=_et_cache)
-            results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
-            return (idx, results)
-
-        def _on_group_complete(fut):
-            try:
-                idx, results = fut.result()
-                with self._group_results_lock:
-                    self._group_results[idx] = results
-                    _n_done[0] += 1
-                    done = _n_done[0]
-                self._scan_group_done.emit(done, n_groups)
-            except Exception as e:
-                print(f"[错误] 组处理失败: {e}")
-
-        from concurrent.futures import ThreadPoolExecutor
-        _concurrent = min(mw, n_groups, 4)
-        pool = ThreadPoolExecutor(max_workers=_concurrent)
-        for idx, group in enumerate(valid):
-            fut = pool.submit(_process_one_group, idx, group)
-            fut.add_done_callback(_on_group_complete)
-        pool.shutdown(wait=False)
+            fut = _ph1_pool.submit(_phase1_group, idx, group)
+            fut.add_done_callback(_on_ph1_done)
+        _ph1_pool.shutdown(wait=False)
 
     def _start_create_batches(self, n_groups):
         """偏移校正完成后开始逐帧创建导航"""
@@ -928,6 +940,7 @@ class MainWindow(FluentWindowBase):
         if bid in self._batch_pages:
             _, ranking = self._batch_pages[bid]
             ranking.set_results(group_results)
+        QApplication.processEvents()
         if self._first_bid is None:
             self._first_bid = bid
 
@@ -1686,20 +1699,30 @@ def main():
             window._scan_warning = _notify('warning', "提示", "正在加载历史排名，不建议操作界面",
                                                    duration=-1, parent=window)
         QApplication.processEvents()
-        def _load():
-            now = time.time()
-            for bd in saved:
-                if cleanup_idx == 1 and now - bd.get('timestamp', 0) > 86400:
-                    continue
-                info = window._bm.restore_batch(bd)
-                window._add_batch_nav(info.id, info.name, defer_add=True)
-            window._dash.scanning_lbl.setVisible(False)
-            _close_warning(window)
-            window._flush_deferred_navs()
-        if n_batches > 10:
-            QTimer.singleShot(100, _load)
-        else:
-            _load()
+        now = time.time()
+        for i, bd in enumerate(saved):
+            if cleanup_idx == 1 and now - bd.get('timestamp', 0) > 86400:
+                continue
+            info = window._bm.restore_batch(bd)
+            window._add_batch_nav(info.id, info.name, defer_add=True)
+            if i % 5 == 0:
+                window._dash.scanning_lbl.setText(f"正在加载 {i+1}/{n_batches} 个批次")
+                QApplication.processEvents()
+        window._dash.scanning_lbl.setVisible(False)
+        window._flush_deferred_navs()
+        # 预加载所有批次结果 + 缩略图缓存，完成后才关提示
+        for _b in window._bm.all_batches():
+            if not _b.results:
+                load_batch_results(_b)
+        if RankingPage._thumb_mode >= 1:
+            _tsize = max(80, window.all_batches_page._card_w - 40)
+            for _b in window._bm.all_batches():
+                if _b.results:
+                    _p = _b.results[0].get('path', '')
+                    if _p and os.path.exists(_p):
+                        _load_thumb_fast(_p, _tsize, _b.results[0])
+        window.all_batches_page.refresh()
+        _close_warning(window)
 
     # ── 完整原图缩略图模式 ──
     thumb_idx = settings.get('thumb_full', 2)

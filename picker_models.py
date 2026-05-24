@@ -239,6 +239,7 @@ def _close_warning(win):
         if w is None:
             return
         win._scan_warning = None
+        w.hide()
         w.close()
     except RuntimeError:
         pass
