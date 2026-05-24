@@ -295,6 +295,34 @@ class RawSharpnessPicker:
             return json.loads(r.stdout)[0]
         except Exception: return None
 
+    def _run_exiftool_batch(self, paths):
+        """一次性调用 exiftool 读取多张照片，返回 {path: data} 字典"""
+        try:
+            import subprocess, json
+            exif = self._find_exiftool()
+            if not exif: return {}
+            cache = {}
+            batch = []
+            for p in paths:
+                if len(' '.join(batch + [p])) > 7000:
+                    r = subprocess.run([exif, '-json'] + batch, capture_output=True, text=True,
+                                       timeout=60, stdin=subprocess.DEVNULL,
+                                       creationflags=subprocess.CREATE_NO_WINDOW)
+                    for entry in json.loads(r.stdout):
+                        cache[os.path.normpath(entry.get('SourceFile', ''))] = entry
+                    batch = [p]
+                else:
+                    batch.append(p)
+            if batch:
+                r = subprocess.run([exif, '-json'] + batch, capture_output=True, text=True,
+                                   timeout=60, stdin=subprocess.DEVNULL,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+                for entry in json.loads(r.stdout):
+                    cache[os.path.normpath(entry.get('SourceFile', ''))] = entry
+            return cache
+        except Exception:
+            return {}
+
     def _exiftool_focus(self, image_path, et_data=None):
         d = et_data if et_data is not None else self._run_exiftool(image_path)
         if d is None: return None
@@ -559,10 +587,9 @@ class RawSharpnessPicker:
         if image_region is None: return 0
         gray = cv2.cvtColor(image_region, cv2.COLOR_RGB2GRAY).astype(np.float64)
         lap = cv2.Laplacian(gray, cv2.CV_64F, ksize=3)
-        lap_abs = np.abs(lap[1:-1, 1:-1])
-        threshold = lap_abs.mean() + lap_abs.std()
-        strong = lap_abs[lap_abs >= threshold]
-        return float(strong.var()) if len(strong) >= 20 else 0.0
+        gx = cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3)
+        return float(np.sum(gx**2 + gy**2))
 
     @staticmethod
     def _wavelet_denoise(ch, threshold):
@@ -646,16 +673,64 @@ class RawSharpnessPicker:
             return cv2.fastNlMeansDenoisingColored(region, None, h, h, 7, 21)
         return region
 
+    def align_center(self, ref_region, target_path, target_center, crop_size, rgb=None):
+        """全图模板匹配对齐：降采样 → matchTemplate
+        若外部已解码 rgb（numpy 数组），传入避免重复解码。
+        返回 (校正后焦点, rgb或None) —— rgb 供调用方复用做区域裁切。"""
+        cx, cy = target_center
+        try:
+            _own_rgb = rgb is None
+            if _own_rgb:
+                rgb = self._load_rgb(target_path)
+            if rgb is None:
+                return target_center, None
+            h, w = rgb.shape[:2]
+            scale = min(2000 / w, 2000 / h, 1.0)
+            small = cv2.resize(rgb, None, fx=scale, fy=scale) if scale < 1 else rgb
+            ref = cv2.resize(ref_region, None, fx=scale, fy=scale) if scale < 1 else ref_region
+            sg = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
+            rg = cv2.cvtColor(ref, cv2.COLOR_RGB2GRAY)
+            tm = cv2.matchTemplate(sg, rg, cv2.TM_CCOEFF_NORMED)
+            _, conf, _, loc = cv2.minMaxLoc(tm)
+            del small
+            if _own_rgb:
+                del rgb
+                rgb = None
+            if conf > 0.25:
+                nc_x = (loc[0] + ref.shape[1] // 2) / scale
+                nc_y = (loc[1] + ref.shape[0] // 2) / scale
+                dx, dy = int(nc_x - cx), int(nc_y - cy)
+                return (cx + dx, cy + dy), rgb
+        except Exception:
+            pass
+        return target_center, None
+
     def _process_one(self, file_path, manual_center, crop_size, detect_mode=0, use_exif=True,
                      denoise_mode=0, denoise_strength=5,
-                     iso_auto=False, iso_threshold=800):
-        """detect_mode: 0=手动框选(弹框选对话框), 1=整图清晰度(全图方差兜底)"""
+                     iso_auto=False, iso_threshold=800,
+                     align_ref=None, et_cache=None, preloaded_rgb=None):
+        """detect_mode: 0=手动框选(弹框选对话框), 1=整图清晰度(全图方差兜底)
+        et_cache: {path: dict} 预读 EXIF 缓存；preloaded_rgb: 外部已解码 RGB"""
+        _t0 = time.time()
         try:
-            et = self._run_exiftool(file_path) if use_exif else None
+            et = None
+            if use_exif:
+                if et_cache is not None:
+                    et = et_cache.get(file_path)
+                else:
+                    et = self._run_exiftool(file_path)
+            _t_exif = time.time()
             focus_point = manual_center if manual_center else (self._exiftool_focus(file_path, et_data=et) if use_exif else None)
             exif_ok = (focus_point is not None)
 
-            # ISO 自动降噪：关则无降噪，开则仅超过阈值时以 denoise_strength 降噪
+            _own_rgb = preloaded_rgb is None
+            rgb = preloaded_rgb if preloaded_rgb is not None else self._load_rgb(file_path)
+            _t_decode = time.time()
+
+            if align_ref is not None and focus_point is not None and rgb is not None:
+                focus_point, rgb = self.align_center(align_ref, file_path, focus_point, crop_size, rgb=rgb)
+            _t_align = time.time()
+
             eff_mode = denoise_mode if (iso_auto and et) else 0
             eff_strength = denoise_strength
             if eff_mode > 0:
@@ -669,16 +744,13 @@ class RawSharpnessPicker:
                     eff_mode = 0
 
             if exif_ok:
-                # EXIF 成功（或手动指定焦点）：裁切评分，不依赖 detect_mode
-                region = self.extract_focus_region(file_path, focus_point, size=crop_size)
+                region = self.extract_focus_region(file_path, focus_point, size=crop_size, rgb=rgb)
                 if eff_mode > 0:
                     region = self._denoise(region, eff_mode, eff_strength)
                 sharpness = self.calculate_sharpness(region)
             elif detect_mode == 1:
-                # 整图清晰度 + EXIF 失败（或强制不用 EXIF）：全图方差兜底
                 rgb = self._load_rgb(file_path)
                 sharpness, focus_point = self._full_image_sharpness(rgb)
-                # 居中裁切正方形，避免缩略图被压扁
                 h, w = rgb.shape[:2]
                 side = min(h, w)
                 top = (h - side) // 2; left = (w - side) // 2
@@ -691,10 +763,20 @@ class RawSharpnessPicker:
                         'crop_size': crop_size, 'exif_success': exif_ok,
                         'full_image_scan': True}
             else:
-                # 手动框选 + EXIF 失败：post 对话框触发重新处理，此处放空等待覆盖
                 focus_point = (0, 0); region = None; sharpness = 0
 
             exif_info = self._exiftool_meta(file_path, et_data=et)
+            _t_meta = time.time()
+            if _own_rgb and rgb is not None:
+                del rgb
+            _total = time.time() - _t0
+            if _total > 1.0:
+                _tag = " 对齐" if align_ref is not None else ""
+                print(f"[计时]{_tag} {os.path.basename(file_path)}: "
+                      f"EXIF={_t_exif-_t0:.2f}s 解码={_t_decode-_t_exif:.2f}s"
+                      f" 对齐={_t_align-_t_decode:.2f}s"
+                      f" 裁切评分={_t_meta-_t_align:.2f}s"
+                      f" 总计={_total:.2f}s")
             return {'path': file_path, 'name': os.path.basename(file_path),
                     'focus_point': focus_point, 'exif_info': exif_info,
                     'sharpness': sharpness, 'region': region,
@@ -709,7 +791,9 @@ class RawSharpnessPicker:
     def process_files(self, file_paths, progress_callback=None, manual_center=None,
                       cancel_flag=None, crop_size=600, max_workers=4, detect_mode=0, use_exif=True,
                       denoise_mode=0, denoise_strength=5,
-                      iso_auto=False, iso_threshold=800):
+                      iso_auto=False, iso_threshold=800,
+                      align_ref=None, align_ref_path=None,
+                      et_cache=None):
         self._update_max_desired(max_workers)
         from concurrent.futures import ThreadPoolExecutor, as_completed
         self.results = []
@@ -718,7 +802,9 @@ class RawSharpnessPicker:
         with ThreadPoolExecutor(max_workers=max(min(max_workers, n), 1)) as ex:
             futs = {ex.submit(self._process_one, p, manual_center, crop_size, detect_mode, use_exif,
                               denoise_mode, denoise_strength,
-                              iso_auto, iso_threshold): p for p in file_paths}
+                              iso_auto, iso_threshold,
+                              align_ref if p != align_ref_path else None,
+                              et_cache=et_cache): p for p in file_paths}
             for fut in as_completed(futs):
                 if cancel_flag and cancel_flag(): ex.shutdown(wait=False, cancel_futures=True); break
                 r = fut.result(); self.results.append(r); done[0] += 1
@@ -730,15 +816,17 @@ class RawSharpnessPicker:
         self.results = ok + fail
         return self.results
 
-    def keep_sharpest_only(self, output_mode=0, custom_path=None):
+    def keep_sharpest_only(self, output_mode=0, custom_path=None, keep_n=1):
         """output_mode: 0=待删除文件夹, 1=回收站, 2=自定义路径
+        keep_n: 保留前几张（默认 1）
         返回 (移动数量, [(原始路径, 目标路径)])"""
-        if not self.results: return (0, [])
+        if not self.results or keep_n < 1: return (0, [])
+        keep_n = min(keep_n, len(self.results))
         best_path = self.results[0]['path']
         count = 0; moved = []
         if output_mode == 2 and custom_path:
             os.makedirs(custom_path, exist_ok=True)
-        for result in self.results[1:]:
+        for result in self.results[keep_n:]:
             src = result['path']
             if not os.path.exists(src):
                 continue

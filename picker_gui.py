@@ -22,12 +22,13 @@ from PyQt5.QtGui import (
 )
 
 from qfluentwidgets import (
-    PushButton, PrimaryPushButton, CardWidget, Slider, ProgressBar, ScrollArea,
+    PushButton, PrimaryPushButton, PrimarySplitPushButton, CardWidget, Slider, ProgressBar, ScrollArea,
     InfoBar, InfoBarPosition, setTheme, Theme, FluentIcon as FI,
     TitleLabel, BodyLabel, CaptionLabel, StrongBodyLabel, SubtitleLabel,
     SwitchButton, setThemeColor, MSFluentWindow, NavigationItemPosition, MSFluentTitleBar,
     SettingCardGroup, SwitchSettingCard, ComboBoxSettingCard, RangeSettingCard,
-    HyperlinkCard, RoundMenu, Action, isDarkTheme, LineEdit, ComboBox, TogglePushButton
+    HyperlinkCard, RoundMenu, Action, isDarkTheme, LineEdit, ComboBox, TogglePushButton,
+    SegmentedWidget,
 )
 from qframelesswindow import FramelessDialog
 from qfluentwidgets.common.config import OptionsConfigItem, RangeConfigItem, ConfigItem, OptionsValidator, RangeValidator
@@ -88,8 +89,12 @@ def _start_preload_thread(paths):
     t.start()
     return t
 class FullPreviewDialog(FramelessDialog):
+    _compare_memory = False  # 跨实例记忆对比模式状态
+    _output_mode = 0  # 0=待删除文件夹 1=回收站
+
     def __init__(self, image_path, focus_point=(0, 0), crop_size=600, parent=None, all_paths=None, results=None):
         super().__init__(parent)
+        self.setWindowModality(Qt.ApplicationModal)
         title_bar = MSFluentTitleBar(self)
         title_bar.setFixedHeight(35)
         title_bar.maxBtn.hide()
@@ -105,8 +110,11 @@ class FullPreviewDialog(FramelessDialog):
         self._results = results
         self._left_idx = 0
         self._right_idx = 1
-        self._compare = False  # 对比模式
+        self._compare = FullPreviewDialog._compare_memory  # 对比模式
         self._syncing = False
+        self._sync_enabled = True
+        self._last_deleted = None
+        self.deleted_paths = []
         if self._paths and image_path in self._paths:
             self._left_idx = self._paths.index(image_path)
 
@@ -173,14 +181,33 @@ class FullPreviewDialog(FramelessDialog):
         bar = QHBoxLayout(); bar.setContentsMargins(8, 4, 8, 4); bar.setSpacing(8)
         self._mode = "fit"
         bar.addStretch()
-        self._btn_fit = PushButton("整图")
-        self._btn_fit.clicked.connect(lambda: self._zoom("fit")); bar.addWidget(self._btn_fit)
-        self._btn_crop = PushButton("裁切处")
-        self._btn_crop.clicked.connect(lambda: self._zoom("crop")); bar.addWidget(self._btn_crop)
-        self._update_zoom_btns()
-        self._btn_compare = TogglePushButton("对比", self)
+        self._zoom_seg = SegmentedWidget(self)
+        self._zoom_seg.addItem("fit", "整图", lambda: self._zoom("fit"))
+        self._zoom_seg.addItem("crop", "裁切处", lambda: self._zoom("crop"))
+        self._zoom_seg.setCurrentItem("fit")
+        self._zoom_seg.setFixedWidth(140)
+        bar.addWidget(self._zoom_seg)
+        self._btn_compare = TogglePushButton("双图对比", self)
         self._btn_compare.toggled.connect(self._toggle_compare)
         bar.addWidget(self._btn_compare)
+        self._btn_sync = TogglePushButton("联动", self)
+        self._btn_sync.setChecked(self._sync_enabled)
+        self._btn_sync.toggled.connect(lambda v: setattr(self, '_sync_enabled', v))
+        self._btn_sync.hide()
+        bar.addWidget(self._btn_sync)
+        self._btn_del = PushButton("删除", self)
+        self._btn_del.clicked.connect(self._delete_current)
+        bar.addWidget(self._btn_del)
+        self._btn_del_left = PushButton("删除左", self)
+        self._btn_del_left.clicked.connect(lambda: self._delete_side(False))
+        self._btn_del_left.hide()
+        bar.addWidget(self._btn_del_left)
+        self._btn_del_right = PushButton("删除右", self)
+        self._btn_del_right.clicked.connect(lambda: self._delete_side(True))
+        self._btn_del_right.hide()
+        bar.addWidget(self._btn_del_right)
+        # 对比模式初始状态同步（必须在所有按钮创建后）
+        self._btn_compare.setChecked(self._compare)
         bar.addWidget(CaptionLabel("滚轮缩放 · 拖拽平移 · ESC 关闭"))
         bar.addStretch(); layout.addLayout(bar)
 
@@ -191,12 +218,24 @@ class FullPreviewDialog(FramelessDialog):
         self._right_view.horizontalScrollBar().valueChanged.connect(self._on_scroll)
         self._right_view.verticalScrollBar().valueChanged.connect(self._on_scroll)
         title_bar.raise_()
+        if self._compare:
+            QTimer.singleShot(0, lambda: self._toggle_compare(True))
+        # Ctrl+Z 撤销删除（需在 self._paths 就绪后才添加）
+        from PyQt5.QtWidgets import QShortcut
+        from PyQt5.QtGui import QKeySequence
+        _z = QShortcut(QKeySequence("Ctrl+Z"), self)
+        _z.activated.connect(self._undo_delete)
 
     def _toggle_compare(self, checked):
         self._compare = checked
+        FullPreviewDialog._compare_memory = checked
         self._rprev_btn.setVisible(checked)
         self._rnext_btn.setVisible(checked)
         self._right_lbl.setVisible(checked)
+        self._btn_del.setVisible(not checked)
+        self._btn_del_left.setVisible(checked)
+        self._btn_del_right.setVisible(checked)
+        self._btn_sync.setVisible(checked)
         if checked:
             self._right_idx = min(self._left_idx + 1, len(self._paths) - 1)
             self._container_layout.addWidget(self._right_view)
@@ -214,7 +253,9 @@ class FullPreviewDialog(FramelessDialog):
         path = self._paths[idx] if self._paths and 0 <= idx < len(self._paths) else ''
         if not path or not os.path.exists(path):
             t = scene.addText("📁 文件已移动或删除\n无法预览")
-            if t: t.setFont(QFont("Segoe UI", 20))
+            if t:
+                t.setFont(QFont("Segoe UI", 20))
+                t.setDefaultTextColor(QColor("#ddd" if isDarkTheme() else "#333"))
             return
         img = _cache_get(path) or self._load_image(path)
         if img:
@@ -307,6 +348,79 @@ class FullPreviewDialog(FramelessDialog):
             self._right_idx += 1
             self._load_right()
 
+    def _delete_path(self, idx):
+        """删除指定索引的照片，按输出模式移动，记录撤销信息"""
+        path = self._paths[idx] if 0 <= idx < len(self._paths) else ''
+        if not path or not os.path.exists(path):
+            return idx
+        mode = FullPreviewDialog._output_mode
+        if mode == 1:
+            from picker_core import move_to_recycle_bin
+            try: move_to_recycle_bin(path)
+            except: pass
+        else:
+            trash_dir = os.path.join(os.path.dirname(path), "待删除")
+            os.makedirs(trash_dir, exist_ok=True)
+            dst = os.path.join(trash_dir, os.path.basename(path))
+            if os.path.exists(dst):
+                import time
+                base, ext = os.path.splitext(os.path.basename(path))
+                dst = os.path.join(trash_dir, f"{base}_{int(time.time())}{ext}")
+            try: shutil.move(path, dst)
+            except: pass
+        self.deleted_paths.append(path)
+        self._last_deleted = (path, idx)
+        self._paths.pop(idx)
+        if self._results and idx < len(self._results):
+            self._results.pop(idx)
+        return idx
+
+    def _delete_current(self):
+        if not self._paths:
+            self.close()
+            return
+        self._delete_path(self._left_idx)
+        if not self._paths:
+            self.close()
+            return
+        self._left_idx = min(self._left_idx, len(self._paths) - 1)
+        self._load_current()
+
+    def _delete_side(self, is_right):
+        if not self._paths:
+            self.close()
+            return
+        idx = self._right_idx if is_right else self._left_idx
+        self._delete_path(idx)
+        if not self._paths:
+            self.close()
+            return
+        if is_right:
+            self._right_idx = min(self._right_idx, len(self._paths) - 1)
+            self._load_right()
+        else:
+            self._left_idx = min(self._left_idx, len(self._paths) - 1)
+            self._load_current()
+
+    def _undo_delete(self):
+        if not self._last_deleted:
+            return
+        path, idx = self._last_deleted
+        self._last_deleted = None
+        from picker_core import restore_from_recycle_bin
+        if not os.path.exists(path):
+            restore_from_recycle_bin(path)
+        if not os.path.exists(path):
+            return
+        self._paths.insert(min(idx, len(self._paths)), path)
+        if hasattr(self, '_results') and self._results is not None:
+            self._results.append({'path': path})
+        self._left_idx = min(self._left_idx, idx)
+        self._right_idx = min(self._right_idx, len(self._paths) - 1)
+        self._load_current()
+        if self._compare:
+            self._load_right()
+
     def _wheel_zoom(self, event, source):
         factor = 1.15 if event.angleDelta().y() > 0 else 0.87
         old_pos = source.mapToScene(event.pos())
@@ -318,7 +432,7 @@ class FullPreviewDialog(FramelessDialog):
             source.horizontalScrollBar().value() - delta.x())
         source.verticalScrollBar().setValue(
             source.verticalScrollBar().value() - delta.y())
-        if self._compare:
+        if self._sync_enabled and self._compare:
             target = self._right_view if source is self.view else self.view
             target.setTransform(source.transform())
             tc = target.mapFromScene(old_pos)
@@ -329,7 +443,7 @@ class FullPreviewDialog(FramelessDialog):
                 target.verticalScrollBar().value() - tdelta.y())
 
     def _on_scroll(self):
-        if self._syncing or not self._compare:
+        if self._syncing or not self._compare or not self._sync_enabled:
             return
         self._syncing = True
         # 左→右或右→左同步
@@ -372,12 +486,7 @@ class FullPreviewDialog(FramelessDialog):
         self._scene.addRect(x1, y1, x2 - x1, y2 - y1, pen)
 
     def _update_zoom_btns(self):
-        if self._mode == "fit":
-            self._btn_fit.setText("✓ 整图")
-            self._btn_crop.setText("裁切处")
-        else:
-            self._btn_fit.setText("整图")
-            self._btn_crop.setText("✓ 裁切处")
+        self._zoom_seg.setCurrentItem(self._mode)
 
     def _zoom(self, mode):
         self._mode = mode
@@ -475,7 +584,13 @@ class RankingCard(CardWidget):
             score = StrongBodyLabel("加载失败")
             score.setStyleSheet("color: #e63946;")
         else:
-            score = StrongBodyLabel(f"清晰度 {result['sharpness']:.1f}")
+            sharp = result['sharpness']
+            if self.results_ref and sharp > 0:
+                _max_s = max(r.get('sharpness', 0) for r in self.results_ref)
+                pct = sharp / _max_s * 100 if _max_s > 0 else 0
+                score = StrongBodyLabel(f"清晰度 {pct:.1f}%")
+            else:
+                score = StrongBodyLabel(f"清晰度 {sharp:.1f}")
             score.setStyleSheet("color: #00ed64;")
         view.addWidget(score)
 
@@ -587,20 +702,32 @@ class RankingCard(CardWidget):
 
     def _delete_this(self, path):
         if not os.path.exists(path):
-            InfoBar.warning("提示", "文件已不存在", duration=2000, parent=self.window())
+            InfoBar.warning("提示", "文件已不存在", duration=2000, parent=self.window(), position=InfoBarPosition.TOP)
             return
-        trash_dir = os.path.join(os.path.dirname(path), "待删除")
-        os.makedirs(trash_dir, exist_ok=True)
-        dst = os.path.join(trash_dir, os.path.basename(path))
-        if os.path.exists(dst):
-            base, ext = os.path.splitext(os.path.basename(path))
-            dst = os.path.join(trash_dir, f"{base}_1{ext}")
-        shutil.move(path, dst)
+        from picker_gui import _full_res_cache, _full_res_stop
+        _full_res_cache.pop(path, None)
+        _full_res_stop.set()
+        # 按输出模式移动文件
+        mode = RankingPage._delete_output_mode
+        if mode == 1:
+            from picker_core import move_to_recycle_bin
+            try: move_to_recycle_bin(path)
+            except: pass
+        else:
+            trash_dir = os.path.join(os.path.dirname(path), "待删除")
+            os.makedirs(trash_dir, exist_ok=True)
+            dst = os.path.join(trash_dir, os.path.basename(path))
+            if os.path.exists(dst):
+                import time
+                base, ext = os.path.splitext(os.path.basename(path))
+                dst = os.path.join(trash_dir, f"{base}_{int(time.time())}{ext}")
+            try: shutil.move(path, dst)
+            except: pass
         self.results_ref.remove(self.result)
         QTimer.singleShot(0, self.orderChanged.emit)
         QTimer.singleShot(100, lambda: InfoBar.success(
-            "已删除", f"已移至待删除: {os.path.basename(path)}",
-            duration=2000, parent=self.window()))
+            "已删除", f"已删除: {os.path.basename(path)}",
+            duration=2000, parent=self.window(), position=InfoBarPosition.TOP))
 
     def _refocus(self):
         path = self.result.get('path', '')
@@ -709,13 +836,15 @@ class RankingCard(CardWidget):
 
 class RankingPage(QFrame):
     backRequested = pyqtSignal()
-    keepRequested = pyqtSignal()
+    keepRequested = pyqtSignal(int)  # 保留前几张
     reprocessRequested = pyqtSignal()
     clearRequested = pyqtSignal()
     addPhotosRequested = pyqtSignal()
     filesDropped = pyqtSignal(list)
+    newBatchFromDrop = pyqtSignal(list)
     fileRemoved = pyqtSignal(str)
     refocusRequested = pyqtSignal(str)
+    _delete_output_mode = 0  # 0=待删除文件夹 1=回收站
     _user_cols = 0  # 0=auto, >0=用户手动设置的全局列数
     _wheel_accum = 0  # 滚轮累积量，用于平滑步进
     _thumb_mode = 0  # 0=裁切, 1=原图, 2=原图+裁切（全部历史原图，排名裁切）
@@ -726,7 +855,7 @@ class RankingPage(QFrame):
         self.setObjectName("RankingPage")
         self.setAcceptDrops(True)
         self.results = []; self._thumb_px = 280
-        self._cards = []
+        self._cards = []; self._selected_idx = -1
         self._cols = RankingPage._user_cols or 3
         self._setup_ui()
 
@@ -750,13 +879,47 @@ class RankingPage(QFrame):
         self.clear_btn = PushButton("清除此组图"); self.clear_btn.setIcon(FI.DELETE.icon())
         self.clear_btn.clicked.connect(self.clearRequested.emit)
         bar.addWidget(self.clear_btn)
-        self.keep_btn = PrimaryPushButton("仅保留最清晰")
-        self.keep_btn.setFixedHeight(36)
-        self.keep_btn.clicked.connect(self.keepRequested.emit)
+        self._keep_n = 1
+        self.keep_btn = PrimarySplitPushButton("仅保留最清晰")
+
+        self.keep_btn.button.setMaximumHeight(34)
+        self.keep_btn.dropButton.setMaximumHeight(34)
+        self.keep_menu = RoundMenu(parent=self)
+        for i in range(1, 6):
+            act = Action(f"保留前 {i} 张", triggered=lambda checked, n=i: self._set_keep_n(n))
+            self.keep_menu.addAction(act)
+        self.keep_btn.setFlyout(self.keep_menu)
+        self.keep_btn.clicked.connect(lambda: self.keepRequested.emit(self._keep_n))
         bar.addWidget(self.keep_btn)
 
         layout.addLayout(bar)
         hint = CaptionLabel("拖拽卡片排序 · 点击图片预览 · Ctrl+滚轮切列数"); layout.addWidget(hint)
+
+        # ── 拖放选择条（拖入照片时显示） ──
+        self._drop_bar = QFrame(self)
+        self._drop_bar.setVisible(False)
+        self._drop_bar.setFixedHeight(200)
+        _db_layout = QHBoxLayout(self._drop_bar)
+        _db_layout.setContentsMargins(0, 0, 0, 0)
+        _db_layout.setSpacing(12)
+        self._zone_new = QFrame(self._drop_bar)
+        _znl = QVBoxLayout(self._zone_new); _znl.setAlignment(Qt.AlignCenter)
+        _hl_new = QHBoxLayout(); _hl_new.setAlignment(Qt.AlignCenter); _hl_new.setSpacing(8)
+        _ico_new = QLabel(); _ico_new.setPixmap(FI.FOLDER.icon().pixmap(24, 24))
+        _lbl_new = QLabel("新建照片组"); _lbl_new.setStyleSheet(f"font-size: 20px; font-weight: bold; background: transparent; color: {'white' if isDarkTheme() else 'black'};")
+        _hl_new.addWidget(_ico_new); _hl_new.addWidget(_lbl_new)
+        _znl.addLayout(_hl_new)
+        _db_layout.addWidget(self._zone_new)
+        self._zone_add = QFrame(self._drop_bar)
+        _zal = QVBoxLayout(self._zone_add); _zal.setAlignment(Qt.AlignCenter)
+        _hl_add = QHBoxLayout(); _hl_add.setAlignment(Qt.AlignCenter); _hl_add.setSpacing(8)
+        _ico_add = QLabel(); _ico_add.setPixmap(FI.ADD_TO.icon().pixmap(24, 24))
+        _lbl_add = QLabel("增加到当前组"); _lbl_add.setStyleSheet(f"font-size: 20px; font-weight: bold; background: transparent; color: {'white' if isDarkTheme() else 'black'};")
+        _hl_add.addWidget(_ico_add); _hl_add.addWidget(_lbl_add)
+        _zal.addLayout(_hl_add)
+        _db_layout.addWidget(self._zone_add)
+        layout.addWidget(self._drop_bar)
+
         self.scroll = ScrollArea(); self.scroll.setWidgetResizable(True)
         self.scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
         self.grid_widget = QWidget()
@@ -780,6 +943,8 @@ class RankingPage(QFrame):
         self.results = results; self._cols = self._auto_cols(); self._build_grid()
         self._update_keep_btn()
         self._trigger_preload()
+        if hasattr(self, 'batch') and self.batch:
+            self.batch.picker.results = self.results
 
     def _trigger_preload(self):
         paths = [r['path'] for r in self.results if os.path.exists(r.get('path', ''))]
@@ -792,6 +957,10 @@ class RankingPage(QFrame):
         if self.results:
             self._build_grid()
 
+    def _set_keep_n(self, n):
+        self._keep_n = n
+        self.keep_btn.setText(f"仅保留前 {n} 张")
+
     def _update_keep_btn(self):
         b = getattr(self, 'batch', None)
         kept = getattr(b, 'kept', False)
@@ -799,17 +968,42 @@ class RankingPage(QFrame):
             self.keep_btn.setText("撤销删除")
             self.keep_btn.setEnabled(True)
         else:
-            self.keep_btn.setText("仅保留最清晰")
+            self.keep_btn.setText(f"仅保留前 {self._keep_n} 张")
             self.keep_btn.setEnabled(True)
+
+    _DROP_ZONE_BG = "QFrame { background: rgba(255,255,255,6%); border-radius: 8px; }"
+    _DROP_ZONE_HL = "QFrame { background: rgba(0,237,100,25%); border-radius: 8px; }"
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
+            self._drop_bar.setVisible(True)
+
+    def dragMoveEvent(self, event):
+        pos = event.pos()
+        mid = self._drop_bar.width() // 2
+        if pos.x() < mid:
+            self._zone_new.setStyleSheet(self._DROP_ZONE_HL)
+            self._zone_add.setStyleSheet(self._DROP_ZONE_BG)
+        else:
+            self._zone_new.setStyleSheet(self._DROP_ZONE_BG)
+            self._zone_add.setStyleSheet(self._DROP_ZONE_HL)
+
+    def dragLeaveEvent(self, event):
+        self._drop_bar.setVisible(False)
+        self._zone_new.setStyleSheet(self._DROP_ZONE_BG)
+        self._zone_add.setStyleSheet(self._DROP_ZONE_BG)
 
     def dropEvent(self, event):
+        self._drop_bar.setVisible(False)
         files = [u.toLocalFile() for u in event.mimeData().urls()
                  if u.toLocalFile().lower().endswith(('.jpg', '.jpeg', '.png', '.arw', '.cr2', '.nef', '.raf', '.dng'))]
-        if files:
+        if not files:
+            return
+        mid = self._drop_bar.width() // 2
+        if event.pos().x() < mid:
+            self.newBatchFromDrop.emit(files)
+        else:
             self.filesDropped.emit(files)
 
     def showEvent(self, event):
@@ -849,14 +1043,6 @@ class RankingPage(QFrame):
     def _build_grid(self):
         if not self.results: return
         n = len(self.results); cols = self._cols
-        # 重建前从 grid layout 读取当前 widget 顺序，同步 self.results
-        visual = []
-        for i in range(self.grid_layout.count()):
-            item = self.grid_layout.itemAt(i)
-            if item and item.widget() and hasattr(item.widget(), 'idx'):
-                visual.append(item.widget().idx)
-        if len(visual) == n and any(visual[i] != i for i in range(n)):
-            self.results[:] = [self.results[idx] for idx in visual]
         for c in self._cards: c.setParent(None)
         self._cards.clear()
         while self.grid_layout.count():
@@ -873,10 +1059,16 @@ class RankingPage(QFrame):
             self._cards.append(card); self.grid_layout.addWidget(card, idx // cols, idx % cols)
 
     def _on_preview(self, idx):
+        self._selected_idx = idx
         r = self.results[idx]
         paths = [res['path'] for res in self.results]
-        FullPreviewDialog(r['path'], r['focus_point'], r.get('crop_size', 600), self,
-                          all_paths=paths, results=self.results).exec_()
+        dlg = FullPreviewDialog(r['path'], r['focus_point'], r.get('crop_size', 600), self,
+                                all_paths=paths, results=self.results)
+        dlg.exec_()
+        if dlg.deleted_paths:
+            for p in dlg.deleted_paths:
+                self.results[:] = [r for r in self.results if r.get('path') != p]
+            self._build_grid()
 
     def wheelEvent(self, event):
         if event.modifiers() & Qt.ControlModifier:
@@ -952,7 +1144,14 @@ class DashboardPage(QFrame):
             setattr(self, '_crop_size', v), self.crop_lbl.setText(f"{v}×{v}")))
         cr.addWidget(self.crop_slider); self.crop_lbl = BodyLabel("800×800"); self.crop_lbl.setFixedWidth(80); cr.addWidget(self.crop_lbl)
         cl.addLayout(cr)
-        cl.addStretch()  # focus_combo 已移除
+        # 检测模式选择
+        fr = QHBoxLayout(); fr.setSpacing(12)
+        fr.addStretch(); fr.addWidget(BodyLabel("检测模式"))
+        self._detect_combo = ComboBox()
+        self._detect_combo.addItems(["在对焦点采样", "手动框选"])
+        self._detect_combo.setMinimumWidth(160)
+        fr.addWidget(self._detect_combo); fr.addStretch()
+        cl.addLayout(fr)
 
         # 按钮
         br = QHBoxLayout(); br.setAlignment(Qt.AlignCenter); br.setSpacing(16)
@@ -1135,8 +1334,12 @@ class AllBatchesPage(QFrame):
             return thumb
         colors = {"done": "#0a2a0a", "processing": "#2a2a0a", "error": "#2a0a0a", "pending": "#1a1a1e"}
         icons = {"done": "✅", "processing": "🔄", "error": "❌", "pending": "⏳"}
-        thumb.setText(icons.get(batch.status, "📷"))
-        thumb.setStyleSheet(f"background: {colors.get(batch.status, '#1a1a1e')}; border-radius: 8px; font-size: 32px;")
+        if batch.status == "done" and getattr(batch, 'kept', False):
+            thumb.setText("🗑️")
+            thumb.setStyleSheet("background: #2a1a0a; border-radius: 8px; font-size: 32px;")
+        else:
+            thumb.setText(icons.get(batch.status, "📷"))
+            thumb.setStyleSheet(f"background: {colors.get(batch.status, '#1a1a1e')}; border-radius: 8px; font-size: 32px;")
         return thumb
 
     def _toggle_merge_mode(self):
@@ -1159,7 +1362,7 @@ class AllBatchesPage(QFrame):
             return
         if len(self._bm.all_batches()) < 2:
             self._merge_btn.setChecked(False)
-            InfoBar.warning("提示", "至少需要 2 个批次才能合并", duration=2000, parent=self)
+            InfoBar.warning("提示", "至少需要 2 个批次才能合并", duration=2000, parent=self, position=InfoBarPosition.TOP)
             return
         # 进入选择模式
         self._merge_mode = True
@@ -1198,7 +1401,8 @@ class AllBatchesPage(QFrame):
             cv = QVBoxLayout(card); cv.setContentsMargins(18, 18, 18, 8); cv.setSpacing(4)
             icons = {"done": "✅", "processing": "🔄", "error": "❌", "pending": "⏳"}
             cv.addWidget(self._thumb(b, thumb_s), alignment=Qt.AlignCenter)
-            cv.addWidget(StrongBodyLabel(f"{icons.get(b.status, '📷')} {b.name}"))
+            icon = "🗑️" if (b.status == "done" and getattr(b, 'kept', False)) else icons.get(b.status, '📷')
+            cv.addWidget(StrongBodyLabel(f"{icon} {b.name}"))
             cv.addWidget(CaptionLabel(f"{len(b.files)} 张 · {time.strftime('%H:%M', time.localtime(b.timestamp))}"))
             if b.status == "done" and b.results:
                 cv.addWidget(CaptionLabel(f"冠军: {b.results[0]['name'][:20]}"))
@@ -1251,6 +1455,7 @@ class AllBatchesPage(QFrame):
 class ManualSelectDialog(FramelessDialog):
     def __init__(self, image_path, all_paths=None, rgb=None, parent=None, fixed_size=None, center=None):
         super().__init__(parent)
+        self.setWindowModality(Qt.ApplicationModal)
 
         title_bar = MSFluentTitleBar(self)
         title_bar.setFixedHeight(35)
@@ -1329,7 +1534,7 @@ class ManualSelectDialog(FramelessDialog):
         if fixed_size:
             self._info = CaptionLabel("拖拽移动框选区域（不可缩放）")
         else:
-            self._info = CaptionLabel("按住鼠标左键拖拽画出正方形框选区域")
+            self._info = CaptionLabel("按住鼠标左键拖拽画出正方形框选区域（建议在较清晰的一张框选）")
         bar.addWidget(self._info)
         if len(self._paths) > 1:
             next_btn = PushButton("使用下一张")

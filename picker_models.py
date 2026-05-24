@@ -34,13 +34,23 @@ class BatchInfo:
 
     def start(self, progress_cb, done_cb, error_cb, max_workers=4, detect_mode=0, use_exif=True,
               denoise_mode=0, denoise_strength=5,
-              iso_auto=False, iso_threshold=800):
+              iso_auto=False, iso_threshold=800,
+              align_ref=None, align_ref_path=None):
         self.status = "processing"
         self._cancel.clear()
+        # 安全清理旧线程，防止 QThread: Destroyed while thread is still running
+        if self._worker and self._worker.isRunning():
+            self._cancel.set()
+            self._worker.quit()
+            if not self._worker.wait(3000):
+                self._worker.terminate()
+                self._worker.wait()
+            self._worker.deleteLater()
         self._worker = ProcessWorker(self.picker, self.files, self.crop_size,
                                      self._cancel, self.manual_center, max_workers, detect_mode, use_exif,
                                      denoise_mode, denoise_strength,
-                                     iso_auto, iso_threshold)
+                                     iso_auto, iso_threshold,
+                                     align_ref=align_ref, align_ref_path=align_ref_path)
         self._worker.progress.connect(progress_cb)
         self._worker.finished.connect(lambda r: self._on_done(r, done_cb))
         self._worker.error.connect(lambda m: self._on_error(m, error_cb))
@@ -48,7 +58,10 @@ class BatchInfo:
 
     def _on_done(self, results, callback):
         self.results = results; self.status = "done"
-        self._worker = None
+        if self._worker:
+            self._worker.wait(1000)
+            self._worker.deleteLater()
+            self._worker = None
         if results and results[0].get('region') is not None:
             self.thumbnail = region_to_pixmap(results[0]['region'], 100)
         else:
@@ -69,13 +82,22 @@ class BatchInfo:
 
     def _on_error(self, msg, callback):
         self.error_msg = msg; self.status = "error"
-        self._worker = None
+        if self._worker:
+            self._worker.wait(1000)
+            self._worker.deleteLater()
+            self._worker = None
         callback(self.id, msg)
 
     def cancel(self):
         self._cancel.set()
-        if self._worker and self._worker.isRunning():
-            self._worker.wait(3000)
+        if self._worker:
+            if self._worker.isRunning():
+                self._worker.quit()
+                if not self._worker.wait(3000):
+                    self._worker.terminate()
+                    self._worker.wait()
+            self._worker.deleteLater()
+            self._worker = None
 
 
 class BatchManager:
@@ -213,8 +235,11 @@ if os.path.exists(_old_batches) and not os.path.exists(os.path.join(_batches_dir
 
 def _close_warning(win):
     try:
-        if hasattr(win, "_scan_warning"):
-            win._scan_warning.close()
+        w = getattr(win, '_scan_warning', None)
+        if w is None:
+            return
+        win._scan_warning = None
+        w.close()
     except RuntimeError:
         pass
     try:
@@ -227,6 +252,10 @@ def save_batches(bm):
     bdir = _batches_dir()
     index = []
     for b in bm.all_batches():
+        if not b.results:
+            load_batch_results(b)
+        if not b.results:
+            continue
         results_data = []
         for r in b.results:
             entry = {
