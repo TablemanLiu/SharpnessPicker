@@ -30,7 +30,7 @@ from qfluentwidgets import (
     HyperlinkCard, RoundMenu, Action, isDarkTheme, LineEdit, ComboBox, TogglePushButton,
     SegmentedWidget,
 )
-from qframelesswindow import FramelessDialog
+
 from qfluentwidgets.common.config import OptionsConfigItem, RangeConfigItem, ConfigItem, OptionsValidator, RangeValidator
 
 from picker_core import (_load_thumb_fast, region_to_pixmap,
@@ -88,21 +88,20 @@ def _start_preload_thread(paths):
     t = threading.Thread(target=_run, daemon=True)
     t.start()
     return t
-class FullPreviewDialog(FramelessDialog):
+class FullPreviewDialog(QDialog):
     _compare_memory = False  # 跨实例记忆对比模式状态
     _output_mode = 0  # 0=待删除文件夹 1=回收站
 
     def __init__(self, image_path, focus_point=(0, 0), crop_size=600, parent=None, all_paths=None, results=None):
         super().__init__(parent)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setWindowModality(Qt.ApplicationModal)
+        # 手动管理标题栏（不用 FramelessDialog 的 setTitleBar 和 Mica 效果）
         title_bar = MSFluentTitleBar(self)
         title_bar.setFixedHeight(35)
-        title_bar.maxBtn.hide()
-        title_bar.maxBtn.setDisabled(True)
-        title_bar.minBtn.hide()
-        title_bar.minBtn.setDisabled(True)
         title_bar.setDoubleClickEnabled(False)
-        self.setTitleBar(title_bar)
+        title_bar.raise_()
+        self._title_bar = title_bar
         self.setWindowTitle("图片预览")
         self._fp = focus_point; self._cs = crop_size; self._zf = False
 
@@ -118,15 +117,8 @@ class FullPreviewDialog(FramelessDialog):
         if self._paths and image_path in self._paths:
             self._left_idx = self._paths.index(image_path)
 
-        is_mica = True
-        if parent and hasattr(parent.window(), "is_mica_enabled"):
-            is_mica = parent.window().is_mica_enabled
-        if is_mica:
-            self.windowEffect.setMicaEffect(self.winId(), isDarkMode=isDarkTheme())
-            self.setStyleSheet("FullPreviewDialog { background: transparent; border: none; }")
-        else:
-            self.setAttribute(Qt.WA_TranslucentBackground, False)
-            self.setStyleSheet(f"FullPreviewDialog {{ background: {'#1a1a1a' if isDarkTheme() else '#f0f0f0'}; border: none; }}")
+        self.setAttribute(Qt.WA_TranslucentBackground, False)
+        self.setStyleSheet(f"FullPreviewDialog {{ background: {'#1a1a1a' if isDarkTheme() else '#f0f0f0'}; border: none; }}")
 
         screen = QApplication.primaryScreen()
         if screen:
@@ -506,6 +498,24 @@ class FullPreviewDialog(FramelessDialog):
                              min(h, fy + half) - max(0, fy - half))
                 v.fitInView(rect, Qt.KeepAspectRatio)
         self._update_zoom_btns()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if hasattr(self, '_title_bar'):
+            tb = self._title_bar
+            tb.move(0, 0)
+            tb.resize(self.width(), tb.height())
+        # 位置箭头按钮
+        if hasattr(self, '_prev_btn'):
+            h2 = self.height() // 2 - 50
+            self._prev_btn.move(10, h2)
+            self._next_btn.move(self.width() - 70, h2)
+            self._rprev_btn.move(self.width() // 2 - 90, h2)
+            self._rnext_btn.move(self.width() // 2 + 30, h2)
+        # 文件名标签
+        if hasattr(self, '_left_lbl'):
+            self._left_lbl.move(14, 42)
+            self._right_lbl.move(self.width() // 2 + 14, 42)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -1452,32 +1462,20 @@ class AllBatchesPage(QFrame):
 # 主窗口
 # ═══════════════════════════════════════════════════════════════════════
 
-class ManualSelectDialog(FramelessDialog):
+class ManualSelectDialog(QDialog):
     def __init__(self, image_path, all_paths=None, rgb=None, parent=None, fixed_size=None, center=None):
         super().__init__(parent)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setWindowModality(Qt.ApplicationModal)
 
         title_bar = MSFluentTitleBar(self)
         title_bar.setFixedHeight(35)
-        title_bar.maxBtn.hide()
-        title_bar.maxBtn.setDisabled(True)
-        title_bar.minBtn.hide()
-        title_bar.minBtn.setDisabled(True)
         title_bar.setDoubleClickEnabled(False)
-        self.setTitleBar(title_bar)
         self.setWindowTitle(f"框选比对区域 - {os.path.basename(image_path)}")
 
-        is_mica = True
-        if parent and hasattr(parent.window(), "is_mica_enabled"):
-            is_mica = parent.window().is_mica_enabled
-
-        if is_mica:
-            self.windowEffect.setMicaEffect(self.winId(), isDarkMode=isDarkTheme())
-            self.setStyleSheet("ManualSelectDialog { background: transparent; border: none; }")
-        else:
-            self.setAttribute(Qt.WA_TranslucentBackground, False)
-            bg_color = "#1a1a1a" if isDarkTheme() else "#f0f0f0"
-            self.setStyleSheet(f"ManualSelectDialog {{ background: {bg_color}; border: none; }}")
+        self.setAttribute(Qt.WA_TranslucentBackground, False)
+        bg_color = "#1a1a1a" if isDarkTheme() else "#f0f0f0"
+        self.setStyleSheet(f"ManualSelectDialog {{ background: {bg_color}; border: none; }}")
 
         self._zoomed = False
         self._paths = all_paths or [image_path]

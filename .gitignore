@@ -6,6 +6,10 @@ test2/
 
 .claude/
 
+dist/
+
+PyQt-Fluent-Widgets-master/
+
 __pycache__/
 
 batches.json
