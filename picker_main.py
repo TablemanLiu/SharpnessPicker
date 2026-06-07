@@ -45,7 +45,7 @@ from qfluentwidgets import (
     SettingCardGroup, SwitchSettingCard, ComboBoxSettingCard, RangeSettingCard,
     HyperlinkCard, RoundMenu, Action, isDarkTheme, LineEdit, ComboBox, TogglePushButton
 )
-from qframelesswindow import FramelessDialog
+
 from qfluentwidgets.window.fluent_window import FluentWindowBase
 from qfluentwidgets.common.config import OptionsConfigItem, RangeConfigItem, ConfigItem, OptionsValidator, RangeValidator
 
@@ -204,9 +204,9 @@ class MainWindow(FluentWindowBase):
         self.all_batches_page.mergeRequested.connect(self._on_merge_batches)
 
         # 侧边栏上下箭头
-        self._nav_prev = nav.addItem("_prev_batch", FI.CARE_UP_SOLID,"上一组", lambda: self._on_nav_batch(-1),
+        self._nav_prev = nav.addItem("_prev_batch", FI.UP,"上一组", lambda: self._on_nav_batch(-1),
                                      NavigationItemPosition.TOP)
-        self._nav_next = nav.addItem("_next_batch", FI.CARE_DOWN_SOLID, "下一组", lambda: self._on_nav_batch(1),
+        self._nav_next = nav.addItem("_next_batch", FI.DOWN, "下一组", lambda: self._on_nav_batch(1),
                                      NavigationItemPosition.BOTTOM)
         self._nav_prev.setVisible(False)
         self._nav_next.setVisible(False)

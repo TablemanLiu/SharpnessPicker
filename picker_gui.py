@@ -1067,6 +1067,8 @@ class RankingPage(QFrame):
                                batch_label=batch_label)
             card.clicked.connect(self._on_preview); card.orderChanged.connect(self._build_grid)
             self._cards.append(card); self.grid_layout.addWidget(card, idx // cols, idx % cols)
+            if idx % 4 == 0:  # 每 4 张卡处理一次事件，防止鼠标转圈
+                QApplication.processEvents()
 
     def _on_preview(self, idx):
         self._selected_idx = idx
