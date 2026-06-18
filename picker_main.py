@@ -1,5 +1,5 @@
 # SharpnessPicker - 从多张相似照片中自动挑选最清晰的一张
-# Copyright (C) 2025 N0mad49
+# Copyright (C) 2025 TablemanLiu
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -431,7 +431,7 @@ class MainWindow(FluentWindowBase):
         cleanups = ["关闭程序即清空", "保留 24 小时", "手动清空"]
         storage_group = SettingCardGroup("存储", settings_inner)
         self._cleanup_card = ComboBoxSettingCard(
-            OptionsConfigItem("Storage", "Cleanup", "关闭程序即清空", OptionsValidator(cleanups)),
+            OptionsConfigItem("Storage", "Cleanup", "手动清空", OptionsValidator(cleanups)),
             FI.DELETE, "自动清理", "暂存结果的保留策略", cleanups, settings_inner)
         storage_group.addSettingCard(self._cleanup_card)
         sl.addWidget(storage_group)
@@ -444,7 +444,7 @@ class MainWindow(FluentWindowBase):
         al.addWidget(_tl)
         al.addWidget(BodyLabel("从多张相似照片中自动挑选最清晰的一张。"))
         al.addWidget(HyperlinkCard(
-            "https://github.com/N0mad49/SharpnessPicker",
+            "https://github.com/TablemanLiu/SharpnessPicker",
             "GitHub 仓库", FI.LINK, "查看源代码与更新", parent=self.about_page))
         al.addStretch()
 
@@ -1655,7 +1655,7 @@ def main():
     sound_idx = settings.get('sound_idx', 0)
     window._sound_card.comboBox.setCurrentIndex(min(sound_idx, window._sound_card.comboBox.count() - 1))
 
-    cleanup_idx = settings.get('cleanup', 0)
+    cleanup_idx = settings.get('cleanup', 2)
     window._cleanup_card.comboBox.setCurrentIndex(cleanup_idx)
 
     notify_saved = settings.get('notify', False)
