@@ -33,10 +33,10 @@ from qfluentwidgets import (
 
 from qfluentwidgets.common.config import OptionsConfigItem, RangeConfigItem, ConfigItem, OptionsValidator, RangeValidator
 
-from picker_core import (_load_thumb_fast, region_to_pixmap,
+from picker_core import (_load_thumb_fast, _has_thumb, region_to_pixmap,
     base64_to_region, load_image_rgb,
 )
-from picker_models import _batches_dir, load_batch_results
+from picker_models import load_batch_results
 
 # ── LRU 全分辨率图片缓存（线程安全，2GB 上限） ──
 _full_res_cache = {}
@@ -463,7 +463,7 @@ class FullPreviewDialog(QDialog):
                 except Exception:
                     pass
                 rgb = np.array(pil.convert('RGB'))
-            self._img_data = rgb; h, w, c = rgb.shape
+            h, w, c = rgb.shape
             qimg = QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888).copy()
             _cache_put(image_path, qimg)
             return qimg
@@ -714,9 +714,8 @@ class RankingCard(CardWidget):
         if not os.path.exists(path):
             InfoBar.warning("提示", "文件已不存在", duration=2000, parent=self.window(), position=InfoBarPosition.TOP)
             return
-        from picker_gui import _full_res_cache, _full_res_stop
+        from picker_gui import _full_res_cache
         _full_res_cache.pop(path, None)
-        _full_res_stop.set()
         # 按输出模式移动文件
         mode = RankingPage._delete_output_mode
         if mode == 1:
@@ -940,7 +939,10 @@ class RankingPage(QFrame):
         # 拦截滚轮事件，防止 ScrollArea 上下滚动
         self.scroll.viewport().installEventFilter(self)
 
-    def show_processing(self):
+    def show_processing(self, batch_label=None):
+        self._processing = True
+        self._processing_label = batch_label
+        self._expect_total = 0
         self.results = []
         for c in self._cards: c.setParent(None)
         self._cards.clear()
@@ -948,8 +950,28 @@ class RankingPage(QFrame):
             item = self.grid_layout.takeAt(0)
             if item.widget(): item.widget().setParent(None)
         self.top_lbl.setText("排名 · 处理中...")
+        self._thumb_px = max(self._thumb_px, 140)
+
+    def add_result_card(self, result):
+        """处理过程中逐张上屏（首图完成即可见，无需等整组结束）"""
+        if not getattr(self, '_processing', False) or result is None:
+            return
+        self.results.append(result)
+        if self._expect_total:
+            self.top_lbl.setText(f"排名 · 处理中 {len(self.results)}/{self._expect_total}")
+        bw = max(300, self.scroll.viewport().width() if self.scroll.viewport() else 800)
+        cols = max(1, self._cols or 3)
+        self._thumb_px = max(140, (bw - (cols - 1) * 12) // cols - 36)
+        idx = len(self.results) - 1
+        # 处理中用裁切区域缩略图（即时可得）；完成后 set_results 再按需升级
+        card = RankingCard(idx, result, self._thumb_px, self.results,
+                           use_full_thumb=False, batch_label=self._processing_label)
+        card.clicked.connect(self._on_preview)
+        self._cards.append(card)
+        self.grid_layout.addWidget(card, idx // cols, idx % cols)
 
     def set_results(self, results):
+        self._processing = False
         self.results = results; self._cols = self._auto_cols(); self._build_grid()
         self._update_keep_btn()
         self._trigger_preload()
@@ -1318,21 +1340,10 @@ class AllBatchesPage(QFrame):
         # 完整原图缩略图模式：用冠军照片的完整原图缩略图
         mode = RankingPage._thumb_mode
         if mode >= 1 and batch.status == "done":
-            # 原图模式：获取首张照片路径
-            path = None
-            if batch.results:
-                path = batch.results[0].get('path', '')
-            else:
-                # 从批次文件懒加载首张路径
-                try:
-                    bfile = os.path.join(_batches_dir(), f"b_{batch.id}.json")
-                    with open(bfile, 'r', encoding='utf-8') as f:
-                        bdata = json.load(f)
-                    if bdata.get('results'):
-                        path = bdata['results'][0].get('path', '')
-                except Exception:
-                    pass
-            if path and os.path.exists(path):
+            path = batch.results[0].get('path', '') if batch.results else ''
+            # 仅当缩略图已在缓存中才使用；未命中交给后台预热线程，
+            # 避免在界面线程同步解码 RAW/解析大 JSON 造成卡顿
+            if path and os.path.exists(path) and _has_thumb(path, size):
                 arr = _load_thumb_fast(path, size, batch.results[0] if batch.results else None)
                 if arr is not None and arr.size > 0:
                     h, w, c = arr.shape
@@ -1489,7 +1500,6 @@ class ManualSelectDialog(QDialog):
         self._sx = self._sy = self._ex = self._ey = -1
 
         rgb = self._load_img(image_path)
-        self._img_data = rgb
         self._h, self._w, _ = rgb.shape
         qimg = QImage(rgb.data, self._w, self._h, self._w * 3, QImage.Format_RGB888).copy()
         self._pix = QPixmap.fromImage(qimg)
@@ -1631,7 +1641,7 @@ class ManualSelectDialog(QDialog):
         self._path_idx = (self._path_idx + 1) % len(self._paths); self._cur_path = self._paths[self._path_idx]; self._reload()
 
     def _reload(self):
-        rgb = self._load_img(self._cur_path); self._img_data = rgb; self._h, self._w, _ = rgb.shape
+        rgb = self._load_img(self._cur_path); self._h, self._w, _ = rgb.shape
         qimg = QImage(rgb.data, self._w, self._h, self._w * 3, QImage.Format_RGB888).copy()
         self._pix = QPixmap.fromImage(qimg); self._scene.clear(); self._scene.addPixmap(self._pix)
         self._scene.setSceneRect(0, 0, self._w, self._h)

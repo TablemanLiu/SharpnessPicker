@@ -10,10 +10,23 @@ except ImportError:
     RAWPY_AVAILABLE = False
 
 from PyQt5.QtWidgets import QApplication
+from PyQt5.QtCore import QObject, pyqtSignal
 from picker_core import (RawSharpnessPicker, region_to_base64,
     base64_to_region, region_to_pixmap, move_to_recycle_bin,
 )
-from picker_workers import ProcessWorker
+from picker_service import (ProcessingService, CancellationToken,
+    build_align_primer,
+)
+
+
+class _BatchSignals(QObject):
+    """批次信号桥：把工作线程回调转成排队到 GUI 线程的 Qt 信号"""
+    progress = pyqtSignal(int, int, str)
+    fileDone = pyqtSignal(object)   # 单张结果 dict（增量 UI）
+    finished = pyqtSignal(list)
+    failed = pyqtSignal(str)
+
+
 class BatchInfo:
     """单个批次的状态"""
     def __init__(self, batch_id, name, files, crop_size=600):
@@ -29,39 +42,63 @@ class BatchInfo:
         self.timestamp = time.time()
         self.error_msg = ""
         self.kept = False  # 是否已执行「仅保留最清晰」
-        self._cancel = threading.Event()
-        self._worker = None
+        self._dirty = True      # 新批次需要持久化；从磁盘恢复后置 False
+        self._idx_entry = None  # 已保存的索引条目缓存（自动保存时复用）
+        self._cancel = CancellationToken()
+        self._handle = None
+        self._sigs = None
 
-    def start(self, progress_cb, done_cb, error_cb, max_workers=4, detect_mode=0, use_exif=True,
+    def start(self, progress_cb, done_cb, error_cb, max_workers=4,
+              detect_mode=0, use_exif=True,
               denoise_mode=0, denoise_strength=5,
               iso_auto=False, iso_threshold=800,
-              align_ref=None, align_ref_path=None):
+              want_align_ref=False, on_file=None):
+        """提交到全局 ProcessingService（替代旧 ProcessWorker 线程）。
+
+        want_align_ref: 需要偏移校正时，由服务的前置作业预计算参考区域。
+        on_file: 每完成一张的增量回调（GUI 线程），用于逐卡上屏。
+        """
         self.status = "processing"
         self._cancel.clear()
-        # 安全清理旧线程，防止 QThread: Destroyed while thread is still running
-        if self._worker and self._worker.isRunning():
-            self._cancel.set()
-            self._worker.quit()
-            if not self._worker.wait(3000):
-                self._worker.terminate()
-                self._worker.wait()
-            self._worker.deleteLater()
-        self._worker = ProcessWorker(self.picker, self.files, self.crop_size,
-                                     self._cancel, self.manual_center, max_workers, detect_mode, use_exif,
-                                     denoise_mode, denoise_strength,
-                                     iso_auto, iso_threshold,
-                                     align_ref=align_ref, align_ref_path=align_ref_path)
-        self._worker.progress.connect(progress_cb)
-        self._worker.finished.connect(lambda r: self._on_done(r, done_cb))
-        self._worker.error.connect(lambda m: self._on_error(m, error_cb))
-        self._worker.start()
+        if self._sigs is None:
+            self._sigs = _BatchSignals()
+        s = self._sigs
+        for sig in (s.progress, s.fileDone, s.finished, s.failed):
+            try: sig.disconnect()
+            except TypeError: pass
+        s.progress.connect(progress_cb)
+        if on_file is not None:
+            s.fileDone.connect(on_file)
+        s.finished.connect(lambda r: self._on_done(r, done_cb))
+        s.failed.connect(lambda m: self._on_error(m, error_cb))
+
+        params = dict(crop_size=self.crop_size, manual_center=self.manual_center,
+                      detect_mode=detect_mode, use_exif=use_exif,
+                      denoise_mode=denoise_mode, denoise_strength=denoise_strength,
+                      iso_auto=iso_auto, iso_threshold=iso_threshold)
+        svc = ProcessingService.instance()
+        svc.configure(desired=max_workers)
+        primer = None
+        if want_align_ref:
+            primer = build_align_primer(self.picker, self.files,
+                                        self.manual_center, self.crop_size, use_exif)
+
+        def _file(h, res, done, total):
+            if res is not None:
+                s.fileDone.emit(res)
+                s.progress.emit(done, total, res.get('name', ''))
+
+        def _fin(h, results):
+            s.finished.emit(results)
+
+        self._handle = svc.submit(self.files, params, token=self._cancel,
+                                  primer=primer,
+                                  on_file_done=_file, on_finished=_fin)
 
     def _on_done(self, results, callback):
-        self.results = results; self.status = "done"
-        if self._worker:
-            self._worker.wait(1000)
-            self._worker.deleteLater()
-            self._worker = None
+        # 注意：与 ranking 共享同一列表对象（拖拽排序为原地修改，不可拷贝）
+        self.results = results; self.status = "done"; self._dirty = True
+        self._handle = None
         if results and results[0].get('region') is not None:
             self.thumbnail = region_to_pixmap(results[0]['region'], 100)
         else:
@@ -81,23 +118,17 @@ class BatchInfo:
                 except Exception: pass
 
     def _on_error(self, msg, callback):
-        self.error_msg = msg; self.status = "error"
-        if self._worker:
-            self._worker.wait(1000)
-            self._worker.deleteLater()
-            self._worker = None
+        self.error_msg = msg; self.status = "error"; self._dirty = True
+        self._handle = None
         callback(self.id, msg)
 
     def cancel(self):
-        self._cancel.set()
-        if self._worker:
-            if self._worker.isRunning():
-                self._worker.quit()
-                if not self._worker.wait(3000):
-                    self._worker.terminate()
-                    self._worker.wait()
-            self._worker.deleteLater()
-            self._worker = None
+        """毫秒级协作取消：令牌生效后各阶段边界即退出，无需 terminate。"""
+        self._cancel.cancel()
+        h = self._handle
+        if h is not None:
+            h.abort()
+        self._handle = None
 
 
 class BatchManager:
@@ -145,6 +176,9 @@ class BatchManager:
             if region is not None:
                 info.thumbnail = region_to_pixmap(region, 100)
         info.champion = data.get('champion', '')
+        # 从磁盘恢复：无需重写；缓存索引条目供自动保存复用
+        info._dirty = False
+        info._idx_entry = data
         # 结果留空，点进排名页时按需加载
         info.results = []
         info.picker.results = []
@@ -248,51 +282,70 @@ def _close_warning(win):
     except AttributeError:
         pass
 
-def save_batches(bm):
-    """写入索引 + 各批次的独立结果文件"""
+def save_batches(bm, dirty_only=False):
+    """写入索引 + 各批次独立结果文件。
+
+    dirty_only=True（定时自动保存用）时只重新序列化有改动的批次：
+    - 未改动的批次直接复用缓存的索引条目，跳过 JPEG 编码与写盘；
+    - 结果未加载到内存的懒加载批次不会被强行载入。
+    这样每 30 秒的自动保存不再对全部照片做全量编码，界面不卡顿。
+    """
     bdir = _batches_dir()
     index = []
+    active = set()
     for b in bm.all_batches():
-        if not b.results:
-            load_batch_results(b)
-        if not b.results:
-            continue
-        results_data = []
-        for r in b.results:
-            entry = {
-                'path': r['path'], 'name': r['name'],
-                'focus_point': list(r['focus_point']) if r.get('focus_point') else [0, 0],
-                'sharpness': r.get('sharpness', 0),
-                'crop_size': r.get('crop_size', 600),
-                'exif_success': r.get('exif_success', False),
-                'exif_info': r.get('exif_info', {}),
-            }
-            rt = r.get('region')
-            if rt is not None:
+        fname = f"b_{b.id}.json"
+        entry = getattr(b, '_idx_entry', None)
+        if b.results:
+            if not (dirty_only and not getattr(b, '_dirty', False) and entry is not None):
+                results_data = []
+                for r in b.results:
+                    r_entry = {
+                        'path': r['path'], 'name': r['name'],
+                        'focus_point': list(r['focus_point']) if r.get('focus_point') else [0, 0],
+                        'sharpness': r.get('sharpness', 0),
+                        'crop_size': r.get('crop_size', 600),
+                        'exif_success': r.get('exif_success', False),
+                        'exif_info': r.get('exif_info', {}),
+                    }
+                    rt = r.get('region')
+                    if rt is not None:
+                        try:
+                            r_entry['thumb'] = region_to_base64(rt)
+                        except Exception:
+                            pass
+                    ft = r.get('full_thumb')
+                    if ft:
+                        r_entry['full_thumb'] = ft
+                    results_data.append(r_entry)
                 try:
-                    entry['thumb'] = region_to_base64(rt)
+                    with open(os.path.join(bdir, fname), 'w', encoding='utf-8') as f:
+                        json.dump({'id': b.id, 'results': results_data}, f, ensure_ascii=False)
                 except Exception:
                     pass
-            ft = r.get('full_thumb')
-            if ft:
-                entry['full_thumb'] = ft
-            results_data.append(entry)
-        try:
-            with open(os.path.join(bdir, f"b_{b.id}.json"), 'w', encoding='utf-8') as f:
-                json.dump({'id': b.id, 'results': results_data}, f, ensure_ascii=False)
-        except Exception:
-            pass
-        thumb_b64 = results_data[0].get('thumb', '') if results_data else ''
-        champion = results_data[0].get('name', '') if results_data else ''
-        index.append({
-            'id': b.id, 'name': b.name, 'files': b.files,
-            'crop_size': b.crop_size,
-            'manual_center': list(b.manual_center) if b.manual_center else None,
-            'status': b.status, 'timestamp': b.timestamp,
-            'error_msg': b.error_msg, 'kept': b.kept,
-            'thumb': thumb_b64,
-            'champion': champion,
-        })
+                entry = {
+                    'id': b.id, 'name': b.name, 'files': b.files,
+                    'crop_size': b.crop_size,
+                    'manual_center': list(b.manual_center) if b.manual_center else None,
+                    'status': b.status, 'timestamp': b.timestamp,
+                    'error_msg': b.error_msg, 'kept': b.kept,
+                    'thumb': results_data[0].get('thumb', '') if results_data else '',
+                    'champion': results_data[0].get('name', '') if results_data else '',
+                }
+                b._idx_entry = entry
+                b._dirty = False
+            index.append(entry)
+            active.add(fname)
+        elif entry is not None:
+            # 结果未加载到内存：磁盘上的结果文件已是最新，仅同步状态字段（如 kept）
+            if getattr(b, '_dirty', False):
+                entry.update({
+                    'status': b.status, 'timestamp': b.timestamp,
+                    'error_msg': b.error_msg, 'kept': b.kept,
+                })
+                b._dirty = False
+            index.append(entry)
+            active.add(fname)
     # 清理已被移除批次的旧文件
     try:
         active = {f"b_{b.id}.json" for b in bm.all_batches()}

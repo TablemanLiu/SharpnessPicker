@@ -74,18 +74,26 @@ Windows 桌面工具，从同一场景拍摄的多张照片中自动挑选最清
 - `_full_image_sharpness()` — 全图 Laplacian 方差（整图清晰度模式的兜底）
 - `extract_focus_region()` — 裁剪对焦点周围正方形区域
 - `calculate_sharpness()` — Laplacian 方差计算（手写 3×3 numpy 核，带噪声阈值过滤）
-- `process_files()` — ThreadPoolExecutor 批量处理，每张图独立读取对焦点
+- `process_files()` — 同步兼容入口，内部委托给全局 ProcessingService
 - `keep_sharpest_only()` — 将除第一名外的照片移走（支持待删除文件夹 / 回收站 / 自定义路径三种模式）
+
+### ProcessingService（统一调度层，picker_service.py）
+- 全局唯一线程池：单批 / 文件夹扫描 / 追加照片 / 重新框选全部以文件级作业提交至此
+- `CancellationToken` — 贯穿 EXIF→解码→对齐→降噪各阶段边界，毫秒级协作取消（无 terminate）
+- `build_align_primer()` — 前置作业：批量读整组 EXIF + 预计算偏移校正参考区域（单一实现）
+- `ExifToolSession`（core 层）— `-stay_open` 常驻进程，stdin 流式查询；崩溃自愈、缺失时退回一次性子进程
+- 内存自适应事件驱动：提交/取任务时按比例准入（`_DECODE_BUDGET_MB` 每许可内存预算）刷新解码许可，无常驻监控线程
 
 ### GUI 层
 - `MainWindow(MSFluentWindow)` — Qt 导航壳：Dashboard、全部历史、排名页、设置、帮助
 - `DashboardPage` — 文件选择（按钮 + 拖拽）、裁切滑块、手动/自动对焦开关、进度条
 - `AllBatchesPage` — 批次历史网格，Ctrl+滚轮调大小，按钮：全部仅保留最清晰 / 清除历史
-- `RankingPage` — 可拖拽排序的 RankingCard 网格，Ctrl+滚轮调列数（全局共享）
+- `RankingPage` — 可拖拽排序的 RankingCard 网格；处理中逐卡增量上屏（`add_result_card`）
 - `RankingCard(CardWidget)` — 单张结果卡片：排名徽章、裁剪缩略图、文件名、清晰度分数、右键菜单
 - `FullPreviewDialog` — 全尺寸预览：滚轮缩放、拖拽平移、整图/裁切按钮
 - `ManualSelectDialog` — 手动框选对焦区域
-- `ProcessWorker(QThread)` — 后台处理线程，信号：progress / finished / error
+- `_BatchSignals(QObject)` — 批次信号桥：工作线程回调 → GUI 线程排队信号（models 层）
+- `PhashWorker(QThread)` — pHash 分组 + EXIF 时间排序（信号 groupsReady/progress/error）
 - `BatchInfo` / `BatchManager` — 批次状态管理与 JSON 持久化
 
 ## 关键依赖

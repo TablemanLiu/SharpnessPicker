@@ -58,7 +58,10 @@ from picker_models import (BatchInfo, BatchManager,
     save_batches, load_batches, load_batch_results,
     load_settings, save_settings, _close_warning,
 )
-from picker_workers import ProcessWorker, PhashWorker
+from picker_workers import PhashWorker
+from picker_service import (ProcessingService, CancellationToken,
+    build_align_primer,
+)
 from picker_gui import (RankingCard, RankingPage, DashboardPage,
     AllBatchesPage, FullPreviewDialog, ManualSelectDialog,
 )
@@ -71,6 +74,7 @@ def _notify(level, title, content, parent=None, duration=2000):
 
 class MainWindow(FluentWindowBase):
     _scan_group_done = pyqtSignal(int, int)  # done, total, 线程安全地更新 UI
+    _warm_tick = pyqtSignal()  # 缩略图后台预热进度，驱动历史页增量刷新
 
     def __init__(self):
         super().__init__()
@@ -106,27 +110,41 @@ class MainWindow(FluentWindowBase):
         self._batch_pages = {}
         self._current_batch_id = None
         self._last_undo = None
+        self._scan_tick_lock = threading.Lock()
 
         self._setup_navigation()
         self._setup_pages()
         self.navigationInterface.setCurrentItem(self.dashboard_page.objectName())
         self._scan_group_done.connect(self._on_scan_group_done)
+        self._warm_tick.connect(self.all_batches_page.refresh)
 
-    def _on_scan_group_done(self, done, n):
-        """主线程安全地更新扫描进度"""
-        self._dash.scanning_lbl.setText(f"处理组: {done}/{n}")
-        self._dash.set_progress(done, n, '')
-        if done == -1:
-            if hasattr(self, '_start_phase2_after_ph1'):
-                self._start_phase2_after_ph1()
+    def _on_scan_file_tick(self):
+        """工作线程回调：文件完成计数（线程安全），发信号到 GUI 线程"""
+        with self._scan_tick_lock:
+            self._scan_files_done += 1
+            done = self._scan_files_done
+        self._scan_group_done.emit(done, self._scan_files_total)
+
+    def _on_scan_group_done(self, done, total):
+        """主线程安全地更新扫描进度（按文件计数）"""
+        if total <= 0:
             return
-        if done >= n:
-            self._dash.set_processing(False)
-            print(f"[计时] 文件夹扫描处理完成: {time.time() - self._folder_start_t:.2f} 秒")
-            self._dash.folder_btn.setEnabled(True)
-            _close_warning(self)
-            self._batch_queue = [(i, self._valid_groups[i]) for i in sorted(self._group_results)]
-            self._start_create_batches(n)
+        self._dash.scanning_lbl.setText(f"处理进度: {done}/{total}")
+        self._dash.set_progress(done, total, '')
+        if done >= total:
+            self._finish_scan_processing()
+
+    def _finish_scan_processing(self):
+        self._scan_active = False
+        cancelled = bool(getattr(self, '_scan_token', None) and self._scan_token.cancelled())
+        self._dash.set_processing(False)
+        print(f"[计时] 文件夹扫描处理完成: {time.time() - self._folder_start_t:.2f} 秒")
+        self._dash.folder_btn.setEnabled(True)
+        _close_warning(self)
+        if cancelled or not getattr(self, '_valid_groups', None):
+            return
+        self._batch_queue = list(enumerate(self._valid_groups))
+        self._start_create_batches(len(self._valid_groups))
 
     def resizeEvent(self, e):
         self.titleBar.move(48, 0)
@@ -298,7 +316,7 @@ class MainWindow(FluentWindowBase):
             "关闭后按设定的并发数运行，不因内存不足自动减线",
             ConfigItem("Processing", "DynamicThreads", True), settings_inner)
         self._dynamic_thread_card.switchButton.checkedChanged.connect(
-            lambda v: setattr(RawSharpnessPicker, '_dynamic_mode', v))
+            lambda v: ProcessingService.instance().configure(dynamic=v))
         processing_group.addSettingCard(self._dynamic_thread_card)
         detect_opts = ["整图清晰度", "手动框选"]
         self._detect_card = ComboBoxSettingCard(
@@ -598,15 +616,24 @@ class MainWindow(FluentWindowBase):
         bid = self._bm.create(name, supported, crop)
         batch = self._bm.get(bid); batch.manual_center = manual_center
         self._add_batch_nav(bid, name)
-        # 排名页显示处理中
+        # 排名页显示处理中（手动框选模式卡片上标注来源）
         if bid in self._batch_pages:
             _, ranking = self._batch_pages[bid]
-            ranking.show_processing()
+            ranking.show_processing(batch_label="手动框选" if manual_center else None)
         self._current_batch_id = bid
         self._dash.set_processing(True)
         _batch_start_t = time.time()
 
-        def on_progress(c, t, f): self._dash.set_progress(c, t, f)
+        def on_progress(c, t, f):
+            self._dash.set_progress(c, t, f)
+            if bid in self._batch_pages:
+                self._batch_pages[bid][1]._expect_total = t
+
+        def on_file(res):
+            # 增量上屏：每完成一张立即插卡
+            if res is not None and bid in self._batch_pages:
+                _, ranking = self._batch_pages[bid]
+                ranking.add_result_card(res)
         def on_done(bid, results):
             self._dash.set_processing(False)
             print(f"[计时] 批次 {name} 处理完成: {time.time() - _batch_start_t:.2f} 秒")
@@ -639,61 +666,15 @@ class MainWindow(FluentWindowBase):
         dns = self._denoise_strength_card.slider.value()
         iso_a = self._iso_denoise_card.switchButton.isChecked()
         iso_t = self._iso_threshold_card.slider.value()
-        # 预计算参考区域的裁切，用于后续照片的偏移校正
-        align_ref = None
-        align_ref_path = None
-        _align_on = self._align_card.switchButton.isChecked() if manual_center else self._align_auto_card.switchButton.isChecked()
-        if supported and _align_on:
-            if manual_center:
-                # 手动框选模式：固定焦点，用第一张
-                try:
-                    from picker_core import load_image_rgb
-                    _rgb = load_image_rgb(supported[0])
-                    if _rgb is not None:
-                        h, w = _rgb.shape[:2]
-                        cx, cy = int(manual_center[0]), int(manual_center[1])
-                        cx = max(0, min(cx, w - 1)); cy = max(0, min(cy, h - 1))
-                        half = crop // 2
-                        l = max(0, cx - half); r = min(w, cx + half)
-                        t = max(0, cy - half); b = min(h, cy + half)
-                        align_ref = _rgb[t:b, l:r].copy()
-                        align_ref_path = supported[0]
-                    del _rgb
-                except Exception:
-                    pass
-            else:
-                # 自动模式：遍历前 3 张，选焦点区最清晰的一张作为参考
-                from picker_core import load_image_rgb
-                _tmp_picker = RawSharpnessPicker()
-                _best_score = 50
-                _best_ref = None; _best_path = None
-                for _try_path in supported[:3]:
-                    try:
-                        _fp = _tmp_picker._exiftool_focus(_try_path)
-                        if not _fp or len(_fp) != 2:
-                            continue
-                        _rgb = load_image_rgb(_try_path)
-                        if _rgb is None:
-                            continue
-                        h, w = _rgb.shape[:2]
-                        _cx = max(0, min(int(_fp[0]), w - 1))
-                        _cy = max(0, min(int(_fp[1]), h - 1))
-                        half = crop // 2
-                        l = max(0, _cx - half); r = min(w, _cx + half)
-                        t = max(0, _cy - half); b = min(h, _cy + half)
-                        _ref = _rgb[t:b, l:r].copy()
-                        del _rgb
-                        _score = _tmp_picker.calculate_sharpness(_ref)
-                        if _score > _best_score:
-                            _best_score = _score; _best_ref = _ref; _best_path = _try_path
-                    except Exception:
-                        continue
-                if _best_ref is not None:
-                    align_ref = _best_ref; align_ref_path = _best_path
-        batch.start(on_progress, on_done, on_error, max_workers=mw, use_exif=use_exif, detect_mode=detect_mode,
+        # 偏移校正参考区域由服务的前置作业统一预计算（单一实现）
+        want_align = bool(supported) and (
+            self._align_card.switchButton.isChecked() if manual_center
+            else self._align_auto_card.switchButton.isChecked())
+        batch.start(on_progress, on_done, on_error, max_workers=mw,
+                    use_exif=use_exif, detect_mode=detect_mode,
                     denoise_mode=dnm, denoise_strength=dns,
                     iso_auto=iso_a, iso_threshold=iso_t,
-                    align_ref=align_ref, align_ref_path=align_ref_path)
+                    want_align_ref=want_align, on_file=on_file)
 
     def _on_manual_for_exif_fail(self, bid, failed_results):
         if not failed_results: return
@@ -763,7 +744,7 @@ class MainWindow(FluentWindowBase):
         self._phash_worker = PhashWorker(all_files, threshold, batch_size=50, et_path=et_path)
         self._phash_worker.progress.connect(lambda c, t: self._dash.scanning_lbl.setText(
             f"分析进度: {c}/{t}"))
-        self._phash_worker.finished.connect(self._on_phash_done)
+        self._phash_worker.groupsReady.connect(self._on_phash_done)
         self._phash_worker.error.connect(lambda msg: (
             _notify('error', "分析出错",msg[:200], duration=5000, parent=self),
             _close_warning(self),
@@ -797,12 +778,17 @@ class MainWindow(FluentWindowBase):
             self._dash.folder_btn.setEnabled(True)
             return
 
-        # 并行处理：Phase 1 顺序计算 align_ref，Phase 2 嵌套线程池并发组
+        # 统一提交到全局处理服务：每组一个前置作业（批量EXIF+参考区域预计算），
+        # 完成后组内文件自动入队——不再有 Phase1/Phase2 嵌套线程池
         self._valid_groups = valid
         self._group_results = {}
-        self._group_results_lock = threading.Lock()
         self._first_bid = None
         n_groups = len(valid)
+        self._scan_token = CancellationToken()
+        self._scan_active = True
+        with self._scan_tick_lock:
+            self._scan_files_done = 0
+        self._scan_files_total = sum(len(g) for g in valid)
         self._dash.scanning_lbl.setText("准备中...")
         self._dash.scanning_lbl.setVisible(True)
         self._dash.set_processing(True)
@@ -821,89 +807,23 @@ class MainWindow(FluentWindowBase):
         crop = self._dash.crop_size
         _align_on = self._align_auto_card.switchButton.isChecked()
 
-        # Phase 1: 并行计算各组 align_ref + 合并 EXIF 缓存
-        from picker_core import load_image_rgb
-        _et_cache = {}
-        _align_refs = {}
-        _ph1_lock = threading.Lock()
-        def _phase1_group(idx, group):
-            _tmp_p = RawSharpnessPicker()
-            _grp_cache = _tmp_p._run_exiftool_batch(group)
-            with _ph1_lock:
-                _et_cache.update(_grp_cache)
-            _ref_t = (None, None)
-            if _align_on:
-                _best_s = 50; _best_ref = None; _best_rp = None
-                for _fp in group[:3]:
-                    try:
-                        _et_data = _grp_cache.get(_fp)
-                        if _et_data is None: _et = _tmp_p._exiftool_focus(_fp)
-                        else: _et = _tmp_p._exiftool_focus(_fp, et_data=_et_data)
-                        if not _et or len(_et) != 2: continue
-                        _rgb = load_image_rgb(_fp)
-                        if _rgb is None: continue
-                        h, w = _rgb.shape[:2]
-                        _cx = max(0, min(int(_et[0]), w-1)); _cy = max(0, min(int(_et[1]), h-1))
-                        half = crop // 2
-                        _ref = _rgb[max(0,_cy-half):min(h,_cy+half), max(0,_cx-half):min(w,_cx+half)].copy()
-                        del _rgb
-                        _sc = _tmp_p.calculate_sharpness(_ref)
-                        if _sc > _best_s: _best_s = _sc; _best_ref = _ref; _best_rp = _fp
-                    except Exception:
-                        continue
-                if _best_ref is not None:
-                    _ref_t = (_best_ref, _best_rp)
-                    print(f"[对齐] 组{idx} 参考: {os.path.basename(_best_rp)} 分数: {_best_s:.1f}")
-                else:
-                    print(f"[对齐] 组{idx} 未找到清晰参考，跳过对齐")
-            with _ph1_lock:
-                _align_refs[idx] = _ref_t
-        from concurrent.futures import ThreadPoolExecutor as TPool
-        _ph1_n_done = [0]
-        _ph1_total = len(valid)
-        _ph1_pool = TPool(max_workers=min(mw, _ph1_total))
-        _ph1_lock2 = threading.Lock()
-        def _start_phase2():
-            _n_done = [0]
-            def _process_one_group(idx, group):
-                _ref, _ref_path = _align_refs.get(idx, (None, None))
-                picker = RawSharpnessPicker()
-                results = picker.process_files(group, crop_size=crop, max_workers=mw,
-                    detect_mode=detect_mode, use_exif=use_exif,
-                    denoise_mode=dnm, denoise_strength=dns,
-                    iso_auto=iso_a, iso_threshold=iso_t,
-                    align_ref=_ref, align_ref_path=_ref_path,
-                    et_cache=_et_cache)
-                results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
-                return (idx, results)
-            def _on_group_complete(fut):
-                try:
-                    idx, results = fut.result()
-                    with self._group_results_lock:
-                        self._group_results[idx] = results
-                        _n_done[0] += 1
-                        done = _n_done[0]
-                    self._scan_group_done.emit(done, n_groups)
-                except Exception as e:
-                    print(f"[错误] 组处理失败: {e}")
-            from concurrent.futures import ThreadPoolExecutor
-            _concurrent = min(mw, n_groups, 4)
-            pool = ThreadPoolExecutor(max_workers=_concurrent)
-            for idx, group in enumerate(valid):
-                fut = pool.submit(_process_one_group, idx, group)
-                fut.add_done_callback(_on_group_complete)
-            pool.shutdown(wait=False)
-
-        def _on_ph1_done(fut):
-            with _ph1_lock2:
-                _ph1_n_done[0] += 1
-                if _ph1_n_done[0] >= _ph1_total:
-                    self._scan_group_done.emit(-1, _ph1_total)
-        self._start_phase2_after_ph1 = _start_phase2
+        svc = ProcessingService.instance()
+        svc.configure(desired=mw)
+        base_params = dict(crop_size=crop, detect_mode=detect_mode, use_exif=use_exif,
+                           denoise_mode=dnm, denoise_strength=dns,
+                           iso_auto=iso_a, iso_threshold=iso_t)
         for idx, group in enumerate(valid):
-            fut = _ph1_pool.submit(_phase1_group, idx, group)
-            fut.add_done_callback(_on_ph1_done)
-        _ph1_pool.shutdown(wait=False)
+            primer = build_align_primer(RawSharpnessPicker(), group, None,
+                                        crop, use_exif) if _align_on else None
+
+            def _fin(h, results, _idx=idx):
+                if not h.token.cancelled():
+                    self._group_results[_idx] = results
+
+            svc.submit(group, dict(base_params), token=self._scan_token,
+                       primer=primer,
+                       on_file_done=lambda h, res, d, t: self._on_scan_file_tick(),
+                       on_finished=_fin)
 
     def _start_create_batches(self, n_groups):
         """偏移校正完成后开始逐帧创建导航"""
@@ -965,19 +885,16 @@ class MainWindow(FluentWindowBase):
                 except AttributeError: pass
             _notify('info', "已取消","已取消扫描", duration=2000, parent=self)
             return
-        # 取消单 Worker 处理阶段（扫描后的批处理）
-        if getattr(self, '_scan_worker', None) and self._scan_worker.isRunning():
-            self._scan_worker._cancel.set()
-            self._scan_worker.wait(3000)
+        # 取消扫描后的统一服务批处理阶段
+        if getattr(self, '_scan_active', False):
+            self._scan_active = False
+            if getattr(self, '_scan_token', None):
+                self._scan_token.cancel()  # 各作业在阶段边界毫秒级退出
             self._dash.set_processing(False)
             self._dash.folder_btn.setVisible(True)
             self._dash.folder_btn.setEnabled(True)
             self._dash.scanning_lbl.setVisible(False)
-            if hasattr(self, '_scan_warning'):
-                try: self._scan_warning.close()
-                except RuntimeError: pass
-                try: del self._scan_warning
-                except AttributeError: pass
+            _close_warning(self)
             _notify('info', "已取消","已取消处理", duration=2000, parent=self)
             return
         # 取消单批次处理阶段
@@ -991,6 +908,7 @@ class MainWindow(FluentWindowBase):
                 b._cancel.set()
                 b.status = "error"
                 b.error_msg = "用户取消"
+                b._dirty = True
             self.switchTo(self.dashboard_page)
             self._bm.remove(bid)
             if bid in self._batch_pages:
@@ -1059,12 +977,19 @@ class MainWindow(FluentWindowBase):
         self._current_batch_id = batch_id
         if batch_id in self._batch_pages:
             _, ranking = self._batch_pages[batch_id]
-            ranking.show_processing()
+            ranking.show_processing(batch_label="手动框选" if b.manual_center else None)
 
         self._dash.set_processing(True)
 
         def on_progress(c, t, f):
             self._dash.set_progress(c, t, f)
+            if batch_id in self._batch_pages:
+                self._batch_pages[batch_id][1]._expect_total = t
+
+        def on_file(res):
+            if res is not None and batch_id in self._batch_pages:
+                _, ranking = self._batch_pages[batch_id]
+                ranking.add_result_card(res)
 
         def on_done(bid, results):
             self._dash.set_processing(False)
@@ -1093,60 +1018,15 @@ class MainWindow(FluentWindowBase):
             _orig_done(bid, results)
         detect_mode = 0 if self._detect_card.comboBox.currentIndex() == 1 else 1
         use_exif = not self._no_exif_card.switchButton.isChecked()
-        # 预计算参考区域的裁切，用于偏移校正
-        align_ref = None
-        align_ref_path = None
-        _align_on = self._align_card.switchButton.isChecked() if b.manual_center else self._align_auto_card.switchButton.isChecked()
-        if b.files and _align_on:
-            if b.manual_center:
-                try:
-                    from picker_core import load_image_rgb
-                    _rgb = load_image_rgb(b.files[0])
-                    if _rgb is not None:
-                        h, w = _rgb.shape[:2]
-                        cx2, cy2 = int(b.manual_center[0]), int(b.manual_center[1])
-                        cx2 = max(0, min(cx2, w - 1)); cy2 = max(0, min(cy2, h - 1))
-                        half = b.crop_size // 2
-                        l = max(0, cx2 - half); r = min(w, cx2 + half)
-                        t = max(0, cy2 - half); br = min(h, cy2 + half)
-                        align_ref = _rgb[t:br, l:r].copy()
-                        align_ref_path = b.files[0]
-                    del _rgb
-                except Exception:
-                    pass
-            else:
-                # 自动模式：遍历前 3 张，选焦点区最清晰的一张
-                from picker_core import load_image_rgb
-                _tmp_picker = RawSharpnessPicker()
-                _best_score = 50; _best_ref = None; _best_path = None
-                for _try_path in b.files[:3]:
-                    try:
-                        _fp = _tmp_picker._exiftool_focus(_try_path)
-                        if not _fp or len(_fp) != 2:
-                            continue
-                        _rgb = load_image_rgb(_try_path)
-                        if _rgb is None:
-                            continue
-                        h, w = _rgb.shape[:2]
-                        _cx = max(0, min(int(_fp[0]), w - 1))
-                        _cy = max(0, min(int(_fp[1]), h - 1))
-                        half = b.crop_size // 2
-                        l = max(0, _cx - half); r = min(w, _cx + half)
-                        t = max(0, _cy - half); lower = min(h, _cy + half)
-                        _ref = _rgb[t:lower, l:r].copy()
-                        del _rgb
-                        _score = _tmp_picker.calculate_sharpness(_ref)
-                        if _score > _best_score:
-                            _best_score = _score; _best_ref = _ref; _best_path = _try_path
-                    except Exception:
-                        continue
-                if _best_ref is not None:
-                    align_ref = _best_ref; align_ref_path = _best_path
+        # 偏移校正参考区域由服务的前置作业统一预计算（单一实现）
+        want_align = bool(b.files) and (
+            self._align_card.switchButton.isChecked() if b.manual_center
+            else self._align_auto_card.switchButton.isChecked())
         b.start(on_progress, _timed_done, on_error, max_workers=mw,
                 detect_mode=detect_mode, use_exif=use_exif,
                 denoise_mode=dnm, denoise_strength=dns,
                 iso_auto=iso_a, iso_threshold=iso_t,
-                align_ref=align_ref, align_ref_path=align_ref_path)
+                want_align_ref=want_align, on_file=on_file)
 
     def _output_config(self):
         """读取当前输出模式配置"""
@@ -1163,6 +1043,7 @@ class MainWindow(FluentWindowBase):
             return
         b.files = [f for f in b.files if f != path]
         b.results = [r for r in b.results if r.get('path') != path]
+        b._dirty = True
         if batch_id in self._batch_pages:
             _, ranking = self._batch_pages[batch_id]
             ranking.set_results(b.results)
@@ -1187,6 +1068,7 @@ class MainWindow(FluentWindowBase):
                         shutil.move(trash, path)
             if b and path not in b.files:
                 b.files.append(path)
+                b._dirty = True
                 if b.results:
                     picker = RawSharpnessPicker()
                     new = picker.process_files([path], crop_size=b.crop_size, max_workers=1,
@@ -1253,7 +1135,7 @@ class MainWindow(FluentWindowBase):
             _notify('info', "提示","选择的照片已在批次中", duration=2000, parent=self)
             return
         new_files = [os.path.normpath(f) for f in new_files]
-        b.files.extend(new_files); b.kept = False
+        b.files.extend(new_files); b.kept = False; b._dirty = True
         old_results = list(b.results)
         picker = RawSharpnessPicker()
         detect_mode = 0 if self._detect_card.comboBox.currentIndex() == 1 else 1
@@ -1320,6 +1202,7 @@ class MainWindow(FluentWindowBase):
         if n:
             b.kept = True
             b._undo_moved = moved  # [(src, dst), ...]
+            b._dirty = True
             self._last_undo = ('keep', batch_id)
             if batch_id in self._batch_pages:
                 _, ranking = self._batch_pages[batch_id]; ranking._update_keep_btn()
@@ -1346,6 +1229,7 @@ class MainWindow(FluentWindowBase):
         if ok:
             b.kept = False
             b._undo_moved = []
+            b._dirty = True
             if batch_id in self._batch_pages:
                 _, ranking = self._batch_pages[batch_id]; ranking._update_keep_btn()
             _notify('success', "撤销",f"已还原 {ok} 张", duration=3000, parent=self)
@@ -1679,7 +1563,7 @@ def main():
     window._iso_threshold_card.slider.setValue(settings.get('iso_threshold', 2000))
     dynamic_on = settings.get('dynamic_threads', True)
     window._dynamic_thread_card.switchButton.setChecked(dynamic_on)
-    RawSharpnessPicker._dynamic_mode = dynamic_on
+    ProcessingService.instance().configure(dynamic=dynamic_on)
     from PyQt5.QtCore import QTimer as _PermitTimer
     _permit_timer = _PermitTimer()
     _permit_timer.timeout.connect(lambda: window._dynamic_thread_card.setTitle(
@@ -1710,19 +1594,34 @@ def main():
                 QApplication.processEvents()
         window._dash.scanning_lbl.setVisible(False)
         window._flush_deferred_navs()
-        # 预加载所有批次结果 + 缩略图缓存，完成后才关提示
-        for _b in window._bm.all_batches():
-            if not _b.results:
-                load_batch_results(_b)
-        if RankingPage._thumb_mode >= 1:
-            _tsize = max(80, window.all_batches_page._card_w - 40)
-            for _b in window._bm.all_batches():
-                if _b.results:
-                    _p = _b.results[0].get('path', '')
-                    if _p and os.path.exists(_p):
-                        _load_thumb_fast(_p, _tsize, _b.results[0])
+        # 立即用索引数据刷新网格（缩略图先显示占位/裁切图，不加载完整结果）
         window.all_batches_page.refresh()
         _close_warning(window)
+        # 后台线程预热冠军缩略图缓存：只解析各批次文件里的冠军路径与内嵌
+        # 缩略图，不实例化完整结果（区域数组），界面保持流畅；每 8 批刷新一次
+        if RankingPage._thumb_mode >= 1 and window._bm.order:
+            def _warm_thumbs():
+                try:
+                    _tsize = max(80, window.all_batches_page._card_w - 40)
+                    _n = 0
+                    for _b in list(window._bm.all_batches()):
+                        try:
+                            _bf = os.path.join(_batches_dir(), f"b_{_b.id}.json")
+                            with open(_bf, 'r', encoding='utf-8') as _f:
+                                _d = json.load(_f)
+                            _r0 = (_d.get('results') or [{}])[0]
+                            _p = _r0.get('path', '')
+                            if _p and os.path.exists(_p):
+                                _load_thumb_fast(_p, _tsize, {'full_thumb': _r0.get('full_thumb', '')})
+                        except Exception:
+                            pass
+                        _n += 1
+                        if _n % 8 == 0:
+                            window._warm_tick.emit()
+                    window._warm_tick.emit()
+                except Exception:
+                    pass
+            threading.Thread(target=_warm_thumbs, daemon=True, name="thumb-warm").start()
 
     # ── 完整原图缩略图模式 ──
     thumb_idx = settings.get('thumb_full', 2)
@@ -1758,7 +1657,8 @@ def main():
         'recursive': window._recursive_card.switchButton.isChecked(),
             }))
     _autosave_timer.start(30000)  # 每 30 秒自动保存
-    _autosave_timer.timeout.connect(lambda: save_batches(window._bm) if window._cleanup_card.comboBox.currentIndex() != 0 else None)
+    # dirty_only=True：只序列化有改动的批次，避免全量 JPEG 编码造成周期性卡顿
+    _autosave_timer.timeout.connect(lambda: save_batches(window._bm, dirty_only=True) if window._cleanup_card.comboBox.currentIndex() != 0 else None)
 
     # ── 退出时保存 + 清理 ──
     def on_quit():

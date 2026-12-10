@@ -1,4 +1,4 @@
-import sys, os, time, json, shutil, threading, base64, io, ctypes
+import sys, os, time, json, shutil, threading, base64, io, ctypes, atexit
 os.environ['QWIDGETS_TIPS'] = '0'
 import numpy as np
 from pathlib import Path
@@ -50,13 +50,29 @@ def region_to_pixmap(region, size):
     return QPixmap.fromImage(QImage(arr.data, w, h, w * 3, QImage.Format_RGB888).copy())
 
 _thumb_cache = {}
+_thumb_lock = threading.Lock()
 _CACHE_SIZE = 300  # 磁盘缓存固定尺寸
 
+def _has_thumb(path, size):
+    """缩略图是否已在内存缓存中（不触发解码，供界面线程快速判断）"""
+    with _thumb_lock:
+        return (path, size) in _thumb_cache
+
+def _cache_store(key, arr):
+    """线程安全地写入缩略图缓存（带分段清理）"""
+    with _thumb_lock:
+        if len(_thumb_cache) > 1000:
+            for k in list(_thumb_cache.keys())[:250]:
+                del _thumb_cache[k]
+        _thumb_cache[key] = arr
+
 def _load_thumb_fast(path, size, result=None):
-    """加载图片为裁切方形的缩略图，RAW 用嵌入式 JPEG 加速（~10x），两级缓存"""
+    """加载图片为裁切方形的缩略图，RAW 用嵌入式 JPEG 加速（~10x），两级缓存。
+    慢速解码在锁外进行：后台预热线程工作时不会阻塞界面线程的缓存查询。"""
     key = (path, size)
-    if key in _thumb_cache:
-        return _thumb_cache[key]
+    with _thumb_lock:
+        if key in _thumb_cache:
+            return _thumb_cache[key]
     # 磁盘缓存（从 result 中读取）
     if result and result.get('full_thumb'):
         arr = base64_to_region(result['full_thumb'])
@@ -69,7 +85,7 @@ def _load_thumb_fast(path, size, result=None):
                 arr = arr[top:top + side, left:left + side]
             if arr.shape[0] != size:
                 arr = np.array(PILImage.fromarray(arr).resize((size, size), PILImage.Resampling.NEAREST))
-            _thumb_cache[key] = arr
+            _cache_store(key, arr)
             return arr
     ext = Path(path).suffix.lower()
     if ext in ('.arw', '.raf', '.cr2', '.cr3', '.nef', '.dng') and RAWPY_AVAILABLE:
@@ -82,12 +98,12 @@ def _load_thumb_fast(path, size, result=None):
                     rgb = raw.postprocess(use_camera_wb=True, half_size=True, output_bps=8)
                     pil = PILImage.fromarray(rgb)
         except Exception:
-            _thumb_cache[key] = None; return None
+            _cache_store(key, None); return None
     else:
         try:
             pil = PILImage.open(path)
         except Exception:
-            _thumb_cache[key] = None; return None
+            _cache_store(key, None); return None
     from PIL import ImageOps
     try:
         transposed = ImageOps.exif_transpose(pil)
@@ -108,11 +124,7 @@ def _load_thumb_fast(path, size, result=None):
     # resize 到请求尺寸
     if _CACHE_SIZE != size:
         arr = np.array(PILImage.fromarray(arr).resize((size, size), PILImage.Resampling.NEAREST))
-    if len(_thumb_cache) > 1000:
-        # 分段清理：删除最旧的 250 条，保留近期缓存的 750+ 条
-        for k in list(_thumb_cache.keys())[:250]:
-            del _thumb_cache[k]
-    _thumb_cache[key] = arr
+    _cache_store(key, arr)
     return arr
 
 def region_to_base64(region, size=400):
@@ -244,6 +256,149 @@ def group_photos_by_phash(files, batch_size=30, threshold=10):
     return groups
 
 # ═══════════════════════════════════════════════════════════════════════
+# ExifTool 常驻会话
+# ═══════════════════════════════════════════════════════════════════════
+
+def _find_exiftool_path():
+    """定位 exiftool 可执行文件（EXE 解压目录 / 程序目录 / 子目录）"""
+    if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
+        meipass = sys._MEIPASS
+        for exe_name in ['exiftool.exe', 'exiftool(-k).exe']:
+            exe = os.path.join(meipass, exe_name)
+            if os.path.exists(exe):
+                return exe
+        for entry in os.listdir(meipass):
+            sub = os.path.join(meipass, entry)
+            if os.path.isdir(sub):
+                for exe_name in ['exiftool.exe', 'exiftool(-k).exe']:
+                    exe = os.path.join(sub, exe_name)
+                    if os.path.exists(exe):
+                        return exe
+    d = os.path.dirname(sys.executable if getattr(sys, 'frozen', False) else os.path.abspath(__file__))
+    for exe_name in ['exiftool.exe', 'exiftool(-k).exe']:
+        local = os.path.join(d, exe_name)
+        if os.path.exists(local):
+            return local
+    if os.path.isdir(d):
+        for entry in os.listdir(d):
+            sub = os.path.join(d, entry)
+            if os.path.isdir(sub):
+                for exe_name in ['exiftool.exe', 'exiftool(-k).exe']:
+                    exe = os.path.join(sub, exe_name)
+                    if os.path.exists(exe):
+                        return exe
+    return None
+
+_EXIFTOOL_PATH = None  # 定位结果缓存，避免反复扫目录
+
+
+class ExifToolSession:
+    """常驻 ExifTool 进程（-stay_open 模式），线程安全。
+
+    相比每张/每批 spawn 一次子进程（Windows 约 50~150ms/次），
+    常驻会话把 EXIF 读取变成一次 stdin 往返。响应超时或进程崩溃时
+    自动重启并重试一次；彻底失败由调用方退回一次性子进程兜底。
+    """
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._proc = None
+        self._lines = None
+
+    def _spawn(self):
+        global _EXIFTOOL_PATH
+        if not _EXIFTOOL_PATH:
+            _EXIFTOOL_PATH = _find_exiftool_path()
+        if not _EXIFTOOL_PATH:
+            return False
+        import subprocess, queue as _q
+        try:
+            self._proc = subprocess.Popen(
+                [_EXIFTOOL_PATH, '-stay_open', 'True', '-@', '-'],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, encoding='utf-8',
+                errors='replace',
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        except Exception:
+            self._proc = None
+            return False
+        # charset=utf8：保证中文等非 ASCII 路径经 stdin 参数传递不乱码
+        self._lines = _q.Queue()
+        t = threading.Thread(target=self._pump, daemon=True)
+        t.start()
+        return True
+
+    def _pump(self):
+        """后台线程：持续把 stdout 行灌入队列，供带超时的同步读取"""
+        try:
+            for line in self._proc.stdout:
+                self._lines.put(line.rstrip('\r\n'))
+        except Exception:
+            pass
+        finally:
+            self._lines.put(None)  # EOF 标记
+
+    def _alive(self):
+        return self._proc is not None and self._proc.poll() is None
+
+    def _kill(self):
+        try:
+            if self._proc is not None and self._proc.poll() is None:
+                self._proc.kill()
+        except Exception:
+            pass
+        self._proc = None
+
+    def read_json(self, args, timeout=60.0):
+        """发送一条查询（如 ['-json', path1, path2...]），返回解析后的列表。
+
+        失败返回 None（调用方自行兜底）；查询成功但无条目返回 []。
+        """
+        with self._lock:
+            for attempt in range(2):  # 首次失败 → 重启 → 重试一次
+                if not self._alive() and not self._spawn():
+                    return None
+                try:
+                    w = self._proc.stdin
+                    w.write('-charset\nfilename=utf8\n')  # 中文等非 ASCII 路径
+                    for a in args:
+                        w.write(str(a) + '\n')
+                    w.write('-execute\n')
+                    w.flush()
+                    out = []
+                    deadline = time.monotonic() + timeout
+                    while True:
+                        remain = deadline - time.monotonic()
+                        if remain <= 0:
+                            raise TimeoutError('exiftool 响应超时')
+                        line = self._lines.get(timeout=remain)
+                        if line is None:
+                            raise IOError('exiftool 进程已退出')
+                        if line.strip() == '{ready}':
+                            break
+                        out.append(line)
+                    text = '\n'.join(out).strip()
+                    return json.loads(text) if text else []
+                except Exception:
+                    self._kill()
+            return None
+
+    def close(self):
+        with self._lock:
+            try:
+                if self._alive():
+                    self._proc.stdin.write('-stay_open\nFalse\n')
+                    self._proc.stdin.flush()
+                    self._proc.wait(timeout=2)
+            except Exception:
+                pass
+            self._kill()
+
+
+_ET_SESSION = ExifToolSession()
+atexit.register(_ET_SESSION.close)
+
+
+# ═══════════════════════════════════════════════════════════════════════
 # 算法层
 # ═══════════════════════════════════════════════════════════════════════
 
@@ -252,53 +407,55 @@ class RawSharpnessPicker:
         self.results = []
 
     def _find_exiftool(self):
-        # 1) PyInstaller --onefile 解压目录（打包进 EXE 内的）
-        if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
-            meipass = sys._MEIPASS
-            for exe_name in ['exiftool.exe', 'exiftool(-k).exe']:
-                exe = os.path.join(meipass, exe_name)
-                if os.path.exists(exe):
-                    return exe
-            # 子目录（——add-data "exiftool-13.58_64;exiftool-13.58_64"）
-            for entry in os.listdir(meipass):
-                sub = os.path.join(meipass, entry)
-                if os.path.isdir(sub):
-                    for exe_name in ['exiftool.exe', 'exiftool(-k).exe']:
-                        exe = os.path.join(sub, exe_name)
-                        if os.path.exists(exe):
-                            return exe
-        # 2) 程序同目录
-        d = os.path.dirname(sys.executable if getattr(sys, 'frozen', False) else os.path.abspath(__file__))
-        for exe_name in ['exiftool.exe', 'exiftool(-k).exe']:
-            local = os.path.join(d, exe_name)
-            if os.path.exists(local):
-                return local
-        # 3) 程序同目录的子目录
-        if os.path.isdir(d):
-            for entry in os.listdir(d):
-                sub = os.path.join(d, entry)
-                if os.path.isdir(sub):
-                    for exe_name in ['exiftool.exe', 'exiftool(-k).exe']:
-                        exe = os.path.join(sub, exe_name)
-                        if os.path.exists(exe):
-                            return exe
-        return None
+        return _find_exiftool_path()
 
     def _run_exiftool(self, image_path):
+        # 优先走常驻会话（一次 stdin 往返，无进程创建开销）
         try:
-            import subprocess, json
+            data = _ET_SESSION.read_json(['-json', image_path], timeout=30)
+            if data:
+                return data[0]
+            if data == []:
+                return None  # 会话正常但读不到条目
+        except Exception:
+            pass
+        # 兜底：会话不可用时退回一次性子进程
+        try:
+            import subprocess, json as _json
             exif = self._find_exiftool()
             if not exif: return None
             r = subprocess.run([exif, '-json', image_path], capture_output=True, text=True,
                                timeout=30, stdin=subprocess.DEVNULL,
                                creationflags=subprocess.CREATE_NO_WINDOW)
-            return json.loads(r.stdout)[0]
+            return _json.loads(r.stdout)[0]
         except Exception: return None
 
     def _run_exiftool_batch(self, paths):
-        """一次性调用 exiftool 读取多张照片，返回 {path: data} 字典"""
+        """批量读取多张照片 EXIF：优先常驻会话（单次往返），失败退回分块子进程"""
+        cache = {}
+        norm_paths = [os.path.normpath(p) for p in paths]
+        CH = 400  # 每条查询的文件数上限（控制单次输出体积）
+        all_ok = True
+        for i in range(0, len(norm_paths), CH):
+            try:
+                data = _ET_SESSION.read_json(['-json'] + norm_paths[i:i + CH], timeout=90)
+            except Exception:
+                data = None
+            if data:
+                for entry in data:
+                    sf = entry.get('SourceFile', '')
+                    if sf:
+                        cache[os.path.normpath(sf)] = entry
+            elif data is None:
+                all_ok = False
+        if all_ok or cache:
+            return cache
+        return self._run_exiftool_batch_legacy(norm_paths)
+
+    def _run_exiftool_batch_legacy(self, paths):
+        """旧实现兜底：按命令行长度限制分块，每块 spawn 一次进程"""
         try:
-            import subprocess, json
+            import subprocess, json as _json
             exif = self._find_exiftool()
             if not exif: return {}
             cache = {}
@@ -308,7 +465,7 @@ class RawSharpnessPicker:
                     r = subprocess.run([exif, '-json'] + batch, capture_output=True, text=True,
                                        timeout=60, stdin=subprocess.DEVNULL,
                                        creationflags=subprocess.CREATE_NO_WINDOW)
-                    for entry in json.loads(r.stdout):
+                    for entry in _json.loads(r.stdout):
                         cache[os.path.normpath(entry.get('SourceFile', ''))] = entry
                     batch = [p]
                 else:
@@ -317,7 +474,7 @@ class RawSharpnessPicker:
                 r = subprocess.run([exif, '-json'] + batch, capture_output=True, text=True,
                                    timeout=60, stdin=subprocess.DEVNULL,
                                    creationflags=subprocess.CREATE_NO_WINDOW)
-                for entry in json.loads(r.stdout):
+                for entry in _json.loads(r.stdout):
                     cache[os.path.normpath(entry.get('SourceFile', ''))] = entry
             return cache
         except Exception:
@@ -448,8 +605,6 @@ class RawSharpnessPicker:
             if k in d: result[k] = d[k]
         return result
 
-    _raw_monitor_started = False
-
     @staticmethod
     def _avail_memory_mb():
         """查询当前可用物理内存 (MB)"""
@@ -509,48 +664,16 @@ class RawSharpnessPicker:
                         self._avail = self._permits
 
     _raw_sema = _DynamicSema(8)
-    _max_desired = 8  # 用户设定的并发数上限，由 process_files 更新
+    _max_desired = 8  # 用户设定的并发数上限，由 ProcessingService 维护
     _dynamic_mode = True  # 是否启用内存自适应调控
     _current_permits = 8  # 当前实际许可数，供 UI 读取
+    _DECODE_BUDGET_MB = 350  # 比例准入：每份解码许可的内存预算（MB）
 
     @classmethod
     def _update_max_desired(cls, n):
         cls._max_desired = max(1, n)
 
-    @classmethod
-    def _start_memory_monitor(cls):
-        if cls._raw_monitor_started:
-            return
-        cls._raw_monitor_started = True
-
-        def _monitor():
-            while True:
-                try:
-                    mem_mb = cls._avail_memory_mb()
-                    if mem_mb < 500:
-                        base = 1
-                    elif mem_mb < 1000:
-                        base = 2
-                    elif mem_mb < 2000:
-                        base = 4
-                    else:
-                        base = cls._max_desired  # 内存充裕时不额外限制
-                    if cls._dynamic_mode:
-                        n = min(base, cls._max_desired)
-                    else:
-                        n = cls._max_desired
-                    cls._raw_sema.set_permits(n)
-                    cls._current_permits = n
-                except Exception:
-                    pass
-                time.sleep(2)
-
-        t = threading.Thread(target=_monitor, daemon=True)
-        t.start()
-        print(f"[内存] 监控线程已启动 (可用 {cls._avail_memory_mb()} MB, 上限 {cls._max_desired})")
-
     def _load_rgb(self, image_path, as_bgr=False):
-        self._start_memory_monitor()
         self._raw_sema.acquire()
         try:
             rgb = load_image_rgb(image_path)
@@ -578,18 +701,20 @@ class RawSharpnessPicker:
                 padded[:region.shape[0], :region.shape[1]] = region
                 region = padded
             del rgb
-            return region
+            # 必须拷贝：切片视图会引用整幅解码原图的缓冲区，不拷贝的话
+            # 结果列表持有 region 期间，每张照片完整解码的内存无法释放
+            return region.copy()
         except Exception as e:
             print(f"提取区域失败 {image_path}: {e}")
             return None
 
     def calculate_sharpness(self, image_region):
         if image_region is None: return 0
-        gray = cv2.cvtColor(image_region, cv2.COLOR_RGB2GRAY).astype(np.float64)
-        lap = cv2.Laplacian(gray, cv2.CV_64F, ksize=3)
-        gx = cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3)
-        gy = cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3)
-        return float(np.sum(gx**2 + gy**2))
+        # Tenengrad：Sobel 梯度能量。float32 足够且比 float64 省一半临时缓冲
+        gray = cv2.cvtColor(image_region, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        return float(np.sum(gx.astype(np.float64)**2 + gy.astype(np.float64)**2))
 
     @staticmethod
     def _wavelet_denoise(ch, threshold):
@@ -708,9 +833,15 @@ class RawSharpnessPicker:
     def _process_one(self, file_path, manual_center, crop_size, detect_mode=0, use_exif=True,
                      denoise_mode=0, denoise_strength=5,
                      iso_auto=False, iso_threshold=800,
-                     align_ref=None, et_cache=None, preloaded_rgb=None):
+                     align_ref=None, et_cache=None, preloaded_rgb=None, token=None):
         """detect_mode: 0=手动框选(弹框选对话框), 1=整图清晰度(全图方差兜底)
-        et_cache: {path: dict} 预读 EXIF 缓存；preloaded_rgb: 外部已解码 RGB"""
+        et_cache: {path: dict} 预读 EXIF 缓存；preloaded_rgb: 外部已解码 RGB
+        token: CancellationToken，各阶段边界检查，取消时返回 None"""
+        def _cancelled():
+            return token is not None and token.is_set()
+
+        if _cancelled():
+            return None
         _t0 = time.time()
         try:
             et = None
@@ -719,16 +850,25 @@ class RawSharpnessPicker:
                     et = et_cache.get(file_path)
                 else:
                     et = self._run_exiftool(file_path)
+            if _cancelled():
+                return None
             _t_exif = time.time()
             focus_point = manual_center if manual_center else (self._exiftool_focus(file_path, et_data=et) if use_exif else None)
             exif_ok = (focus_point is not None)
 
             _own_rgb = preloaded_rgb is None
             rgb = preloaded_rgb if preloaded_rgb is not None else self._load_rgb(file_path)
+            if _cancelled():
+                del rgb
+                return None
             _t_decode = time.time()
 
             if align_ref is not None and focus_point is not None and rgb is not None:
                 focus_point, rgb = self.align_center(align_ref, file_path, focus_point, crop_size, rgb=rgb)
+            if _cancelled():
+                if _own_rgb and rgb is not None:
+                    del rgb
+                return None
             _t_align = time.time()
 
             eff_mode = denoise_mode if (iso_auto and et) else 0
@@ -745,16 +885,24 @@ class RawSharpnessPicker:
 
             if exif_ok:
                 region = self.extract_focus_region(file_path, focus_point, size=crop_size, rgb=rgb)
+                if _cancelled():
+                    if _own_rgb and rgb is not None:
+                        del rgb
+                    return None
                 if eff_mode > 0:
                     region = self._denoise(region, eff_mode, eff_strength)
                 sharpness = self.calculate_sharpness(region)
             elif detect_mode == 1:
-                rgb = self._load_rgb(file_path)
+                if _cancelled():
+                    if _own_rgb and rgb is not None:
+                        del rgb
+                    return None
                 sharpness, focus_point = self._full_image_sharpness(rgb)
                 h, w = rgb.shape[:2]
                 side = min(h, w)
                 top = (h - side) // 2; left = (w - side) // 2
-                region = rgb[top:top + side, left:left + side]
+                # 必须拷贝：切片视图会让整幅解码原图随结果常驻内存
+                region = rgb[top:top + side, left:left + side].copy()
                 exif_info = self._exiftool_meta(file_path, et_data=et)
                 del rgb
                 return {'path': file_path, 'name': os.path.basename(file_path),
@@ -794,27 +942,21 @@ class RawSharpnessPicker:
                       iso_auto=False, iso_threshold=800,
                       align_ref=None, align_ref_path=None,
                       et_cache=None):
-        self._update_max_desired(max_workers)
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-        self.results = []
-        if not file_paths: return self.results
-        n = len(file_paths); done = [0]
-        with ThreadPoolExecutor(max_workers=max(min(max_workers, n), 1)) as ex:
-            futs = {ex.submit(self._process_one, p, manual_center, crop_size, detect_mode, use_exif,
-                              denoise_mode, denoise_strength,
-                              iso_auto, iso_threshold,
-                              align_ref if p != align_ref_path else None,
-                              et_cache=et_cache): p for p in file_paths}
-            for fut in as_completed(futs):
-                if cancel_flag and cancel_flag(): ex.shutdown(wait=False, cancel_futures=True); break
-                r = fut.result(); self.results.append(r); done[0] += 1
-                if progress_callback: progress_callback(done[0], n, r['name'])
-        # 成功的结果按清晰度降序排列，失败的结果（sharpness=-1）排在最后
-        ok = [r for r in self.results if r.get('sharpness', 0) >= 0]
-        fail = [r for r in self.results if r.get('sharpness', 0) < 0]
-        ok.sort(key=lambda x: x['sharpness'], reverse=True)
-        self.results = ok + fail
-        return self.results
+        """同步兼容入口：委托给全局 ProcessingService 统一调度。"""
+        from picker_service import ProcessingService
+        svc = ProcessingService.instance()
+        params = dict(crop_size=crop_size, manual_center=manual_center,
+                      detect_mode=detect_mode, use_exif=use_exif,
+                      denoise_mode=denoise_mode, denoise_strength=denoise_strength,
+                      iso_auto=iso_auto, iso_threshold=iso_threshold)
+        if align_ref is not None:
+            params['align_ref'] = align_ref
+            params['align_ref_path'] = align_ref_path
+        if et_cache:
+            params['et_cache'] = et_cache
+        return svc.process_files_sync(self, file_paths, max_workers=max_workers,
+                                      cancel_flag=cancel_flag,
+                                      progress_callback=progress_callback, **params)
 
     def keep_sharpest_only(self, output_mode=0, custom_path=None, keep_n=1):
         """output_mode: 0=待删除文件夹, 1=回收站, 2=自定义路径

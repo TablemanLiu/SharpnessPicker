@@ -12,35 +12,11 @@ except ImportError:
     RAWPY_AVAILABLE = False
 
 from picker_core import RawSharpnessPicker, phash, hamming_distance
-class ProcessWorker(QThread):
-    progress = pyqtSignal(int, int, str); finished = pyqtSignal(list); error = pyqtSignal(str)
-    def __init__(self, picker, files, cs, cancel, manual_center=None, max_workers=4, detect_mode=0, use_exif=True,
-                 denoise_mode=0, denoise_strength=5,
-                 iso_auto=False, iso_threshold=800, parent=None,
-                 align_ref=None, align_ref_path=None):
-        super().__init__(parent)
-        self._picker = picker; self._files = files; self._cs = cs
-        self._cancel = cancel; self._mc = manual_center; self._mw = max_workers; self._dm = detect_mode; self._ue = use_exif
-        self._dnm = denoise_mode; self._dns = denoise_strength
-        self._iso_a = iso_auto; self._iso_t = iso_threshold
-        self._ar = align_ref; self._arp = align_ref_path
-    def run(self):
-        try:
-            r = self._picker.process_files(self._files,
-                progress_callback=lambda c, t, f: self.progress.emit(c, t, f),
-                cancel_flag=self._cancel.is_set, crop_size=self._cs, manual_center=self._mc,
-                max_workers=self._mw, detect_mode=self._dm, use_exif=self._ue,
-                denoise_mode=self._dnm, denoise_strength=self._dns,
-                iso_auto=self._iso_a, iso_threshold=self._iso_t,
-                align_ref=self._ar, align_ref_path=self._arp)
-            if not self._cancel.is_set(): self.finished.emit(r)
-        except Exception:
-            import traceback; self.error.emit(traceback.format_exc())
 
 
 class PhashWorker(QThread):
     progress = pyqtSignal(int, int)   # current, total
-    finished = pyqtSignal(list)       # groups
+    groupsReady = pyqtSignal(list)    # groups（不叫 finished：避免遮蔽 QThread 内置信号）
     error = pyqtSignal(str)
 
     def __init__(self, files, threshold, batch_size=50, et_path=None, parent=None, window_size=1):
@@ -60,17 +36,18 @@ class PhashWorker(QThread):
             # 读取 EXIF DateTimeOriginal 并按时间排序
             files = self._files
             if self._et_path:
-                import subprocess, json, datetime
+                import datetime
+                from picker_core import _ET_SESSION
                 time_map = {}
                 try:
-                    for i in range(0, len(files), 200):
+                    CH = 400  # 常驻会话单次查询文件数上限
+                    for i in range(0, len(files), CH):
                         if self._cancel.is_set(): return
-                        chunk = files[i:i+200]
-                        r = subprocess.run([self._et_path, '-json', '-DateTimeOriginal'] + chunk,
-                                           capture_output=True, text=True, timeout=120,
-                                           stdin=subprocess.DEVNULL,
-                                           creationflags=subprocess.CREATE_NO_WINDOW)
-                        for entry in json.loads(r.stdout):
+                        data = _ET_SESSION.read_json(
+                            ['-json', '-DateTimeOriginal'] + files[i:i+CH], timeout=120)
+                        if not data:
+                            continue
+                        for entry in data:
                             ts = entry.get('DateTimeOriginal', '')
                             if ts:
                                 try:
@@ -86,6 +63,7 @@ class PhashWorker(QThread):
             n = len(files)
             self._files = files  # 保存排序后的文件列表供外部使用
             from concurrent.futures import ThreadPoolExecutor, as_completed
+            done_n = 0
             with ThreadPoolExecutor(max_workers=min(8, max(1, n // 4))) as _phash_pool:
                 _futs = {_phash_pool.submit(phash, f): i for i, f in enumerate(files)}
                 for _fut in as_completed(_futs):
@@ -95,7 +73,8 @@ class PhashWorker(QThread):
                     i = _futs[_fut]
                     h = _fut.result()
                     hashes[i] = 0 if h is None else h
-                    self.progress.emit(sum(1 for hh in hashes if hh != 0), n)
+                    done_n += 1
+                    self.progress.emit(done_n, n)
             groups = [[self._files[0]]]
             # 文件索引 → 所属 group（用于滑动窗口匹配）
             _file_group = {self._files[0]: 0}
@@ -114,12 +93,7 @@ class PhashWorker(QThread):
                 else:
                     groups.append([self._files[i]])
                     _file_group[self._files[i]] = len(groups) - 1
-            self.finished.emit(groups)
+            self.groupsReady.emit(groups)
         except Exception:
             import traceback; self.error.emit(traceback.format_exc())
-
-
-# ═══════════════════════════════════════════════════════════════════════
-# 手动框选对话框
-# ═══════════════════════════════════════════════════════════════════════
 
