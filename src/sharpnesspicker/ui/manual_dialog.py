@@ -6,16 +6,24 @@ from pathlib import Path
 import numpy as np
 from PIL import Image as PILImage
 from PyQt5.QtCore import (
-    Qt, QTimer,
+    Qt,
+    QTimer,
 )
 from PyQt5.QtGui import QColor, QImage, QPen, QPixmap
 from PyQt5.QtWidgets import (
-    QApplication, QDialog, QGraphicsScene, QGraphicsView,
-    QHBoxLayout, QVBoxLayout,
+    QApplication,
+    QDialog,
+    QGraphicsScene,
+    QGraphicsView,
+    QHBoxLayout,
+    QVBoxLayout,
 )
 from qfluentwidgets import (
-    CaptionLabel, MSFluentTitleBar, PrimaryPushButton,
-    PushButton, isDarkTheme,
+    CaptionLabel,
+    MSFluentTitleBar,
+    PrimaryPushButton,
+    PushButton,
+    isDarkTheme,
 )
 
 from ..core.logging import get_logger

@@ -8,6 +8,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -71,18 +72,17 @@ class ExifToolSession:
     常驻会话把 EXIF 读取变成一次 stdin 往返。响应超时或进程崩溃时
     自动重启并重试一次；彻底失败由调用方退回一次性子进程兜底。
     """
-    def __init__(self):
+    def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._proc = None
-        self._lines = None
+        self._proc: subprocess.Popen[str] | None = None
+        self._lines: queue.Queue[str | None] | None = None
 
-    def _spawn(self):
+    def _spawn(self) -> bool:
         global _EXIFTOOL_PATH
         if not _EXIFTOOL_PATH:
             _EXIFTOOL_PATH = find_exiftool_path()
         if not _EXIFTOOL_PATH:
             return False
-        import subprocess, queue as _q
         try:
             self._proc = subprocess.Popen(
                 [_EXIFTOOL_PATH, '-stay_open', 'True', '-@', '-'],
@@ -94,25 +94,28 @@ class ExifToolSession:
             self._proc = None
             return False
         # charset=utf8：保证中文等非 ASCII 路径经 stdin 参数传递不乱码
-        self._lines = _q.Queue()
+        self._lines = queue.Queue()
         t = threading.Thread(target=self._pump, daemon=True)
         t.start()
         return True
 
-    def _pump(self):
-        """后台线程：持续把 stdout 行灌入队列，供带超时的同步读取"""
+    def _pump(self) -> None:
+        """后台线程：持续把 stdout 行灌入队列，供带超时的同步读取。"""
+        proc, lines = self._proc, self._lines
+        if proc is None or proc.stdout is None or lines is None:
+            return
         try:
-            for line in self._proc.stdout:
-                self._lines.put(line.rstrip('\r\n'))
-        except Exception:
-            pass
+            for line in proc.stdout:
+                lines.put(line.rstrip('\r\n'))
+        except (OSError, ValueError):
+            log.debug("ExifTool 输出管道中断", exc_info=True)
         finally:
-            self._lines.put(None)  # EOF 标记
+            lines.put(None)  # EOF 标记
 
-    def _alive(self):
+    def _alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
-    def _kill(self):
+    def _kill(self) -> None:
         try:
             if self._proc is not None and self._proc.poll() is None:
                 self._proc.kill()
@@ -120,7 +123,7 @@ class ExifToolSession:
             pass
         self._proc = None
 
-    def read_json(self, args, timeout=60.0):
+    def read_json(self, args: list[str], timeout: float = 60.0) -> list[dict] | None:
         """发送一条查询（如 ['-json', path1, path2...]），返回解析后的列表。
 
         失败返回 None（调用方自行兜底）；查询成功但无条目返回 []。
@@ -130,7 +133,10 @@ class ExifToolSession:
                 if not self._alive() and not self._spawn():
                     return None
                 try:
-                    w = self._proc.stdin
+                    proc, lines = self._proc, self._lines
+                    w = proc.stdin if proc is not None else None
+                    if w is None or lines is None:
+                        return None
                     w.write('-charset\nfilename=utf8\n')  # 中文等非 ASCII 路径
                     for a in args:
                         w.write(str(a) + '\n')
@@ -142,7 +148,7 @@ class ExifToolSession:
                         remain = deadline - time.monotonic()
                         if remain <= 0:
                             raise TimeoutError('exiftool 响应超时')
-                        line = self._lines.get(timeout=remain)
+                        line = lines.get(timeout=remain)
                         if line is None:
                             raise IOError('exiftool 进程已退出')
                         if line.strip() == '{ready}':
@@ -154,15 +160,16 @@ class ExifToolSession:
                     self._kill()
             return None
 
-    def close(self):
+    def close(self) -> None:
         with self._lock:
+            proc = self._proc
             try:
-                if self._alive():
-                    self._proc.stdin.write('-stay_open\nFalse\n')
-                    self._proc.stdin.flush()
-                    self._proc.wait(timeout=2)
+                if proc is not None and proc.poll() is None and proc.stdin is not None:
+                    proc.stdin.write('-stay_open\nFalse\n')
+                    proc.stdin.flush()
+                    proc.wait(timeout=2)
             except Exception:
-                pass
+                log.debug("关闭 ExifTool 会话失败，强制结束", exc_info=True)
             self._kill()
 
 
@@ -219,7 +226,7 @@ def read_metadata(image_path: str) -> dict | None:
         return None
 
 
-def read_metadata_batch(paths) -> dict[str, dict]:
+def read_metadata_batch(paths: list[str]) -> dict[str, dict]:
     """批量读 EXIF，返回 {规范化路径: 条目}。优先常驻会话，失败退回分块子进程。"""
     cache: dict[str, dict] = {}
     norm_paths = [os.path.normpath(p) for p in paths]
@@ -241,7 +248,7 @@ def read_metadata_batch(paths) -> dict[str, dict]:
     return _read_metadata_batch_legacy(norm_paths)
 
 
-def _read_metadata_batch_legacy(paths) -> dict[str, dict]:
+def _read_metadata_batch_legacy(paths: list[str]) -> dict[str, dict]:
     """旧实现兜底：按命令行长度分块，每块 spawn 一次进程。"""
     exe = find_exiftool_path()
     if not exe:
@@ -272,7 +279,7 @@ def _read_metadata_batch_legacy(paths) -> dict[str, dict]:
     return cache
 
 
-def read_capture_times(files) -> dict[str, float]:
+def read_capture_times(files: list[str]) -> dict[str, float]:
     """读一组照片的 DateTimeOriginal，返回 {路径: 时间戳}。失败项不出现。"""
     import datetime
 

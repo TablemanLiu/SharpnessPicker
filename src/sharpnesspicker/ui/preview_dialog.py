@@ -7,26 +7,41 @@ from pathlib import Path
 import numpy as np
 from PIL import Image as PILImage
 from PyQt5.QtCore import (
-    QRectF, Qt, QTimer,
+    QRectF,
+    Qt,
+    QTimer,
 )
 from PyQt5.QtGui import QColor, QFont, QImage, QPen, QPixmap
 from PyQt5.QtWidgets import (
-    QApplication, QDialog, QGraphicsScene, QGraphicsView,
-    QHBoxLayout, QPushButton, QVBoxLayout, QWidget,
+    QApplication,
+    QDialog,
+    QGraphicsScene,
+    QGraphicsView,
+    QHBoxLayout,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
 )
 from qfluentwidgets import (
-    CaptionLabel, FluentIcon as FI,
-    MSFluentTitleBar, PushButton, SegmentedWidget, TogglePushButton, isDarkTheme,
+    CaptionLabel,
+    MSFluentTitleBar,
+    PushButton,
+    SegmentedWidget,
+    TogglePushButton,
+    isDarkTheme,
+)
+from qfluentwidgets import (
+    FluentIcon as FI,
 )
 
 from ..core.logging import get_logger
 from ..infra.imageio import (
     RAWPY_AVAILABLE,
 )
+from ..infra.recycle import move_to_recycle_bin, restore_from_recycle_bin
+from .preview_cache import _cache_get, _cache_put
 
 log = get_logger(__name__)
-
-from .preview_cache import _cache_get, _cache_put
 
 
 class FullPreviewDialog(QDialog):
@@ -154,8 +169,8 @@ class FullPreviewDialog(QDialog):
         if self._compare:
             QTimer.singleShot(0, lambda: self._toggle_compare(True))
         # Ctrl+Z 撤销删除（需在 self._paths 就绪后才添加）
-        from PyQt5.QtWidgets import QShortcut
         from PyQt5.QtGui import QKeySequence
+        from PyQt5.QtWidgets import QShortcut
         _z = QShortcut(QKeySequence("Ctrl+Z"), self)
         _z.activated.connect(self._undo_delete)
 
@@ -288,7 +303,6 @@ class FullPreviewDialog(QDialog):
             return idx
         mode = FullPreviewDialog._output_mode
         if mode == 1:
-            from picker_core import move_to_recycle_bin
             try: move_to_recycle_bin(path)
             except: pass
         else:
@@ -340,7 +354,6 @@ class FullPreviewDialog(QDialog):
             return
         path, idx = self._last_deleted
         self._last_deleted = None
-        from picker_core import restore_from_recycle_bin
         if not os.path.exists(path):
             restore_from_recycle_bin(path)
         if not os.path.exists(path):

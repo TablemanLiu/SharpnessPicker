@@ -21,7 +21,7 @@ from .core.settings import load_settings, save_settings
 from .infra.storage import migrate_legacy_batches, save_batches
 from .ui.app_settings import apply_settings, collect_settings
 from .ui.main_window import MainWindow
-from .ui.theme import configure_high_dpi, apply_theme
+from .ui.theme import apply_theme, configure_high_dpi
 
 log = get_logger(__name__)
 

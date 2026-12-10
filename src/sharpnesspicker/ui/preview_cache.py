@@ -14,7 +14,7 @@ from ..infra.imageio import load_image_rgb
 log = get_logger(__name__)
 
 
-_full_res_cache = {}
+_full_res_cache: dict[str, QImage] = {}
 _full_res_size = 0
 _FULL_RES_MAX = 2 * 1024 * 1024 * 1024
 _full_res_lock = threading.Lock()
@@ -36,6 +36,15 @@ def _cache_put(path, img):
             k, v = next(iter(_full_res_cache.items()))
             _full_res_size -= v.width() * v.height() * 3
             del _full_res_cache[k]
+
+def _cache_evict(path) -> None:
+    """删除某张图的缓存（文件被删/移走时调用）。"""
+    global _full_res_size
+    with _full_res_lock:
+        img = _full_res_cache.pop(path, None)
+        if img is not None:
+            _full_res_size -= img.width() * img.height() * 3
+
 
 def _cache_full():
     with _full_res_lock:

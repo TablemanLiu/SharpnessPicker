@@ -13,6 +13,7 @@ import sys
 import threading
 import traceback
 from collections.abc import Callable
+from types import TracebackType
 
 from .paths import ensure_dir, logs_dir
 
@@ -71,7 +72,8 @@ def set_error_callback(cb: Callable[[str], None] | None) -> None:
     _error_callback = cb
 
 
-def _report(exc_type, exc_value, exc_tb, source: str) -> None:
+def _report(exc_type: type[BaseException], exc_value: BaseException | None,
+            exc_tb: TracebackType | None, source: str) -> None:
     text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
     logging.getLogger("sharpnesspicker").error("未捕获异常（%s）:\n%s", source, text)
     cb = _error_callback
@@ -86,7 +88,8 @@ def install_excepthooks() -> None:
     """接管主线程与工作线程的未捕获异常。"""
     previous = sys.excepthook
 
-    def _hook(exc_type, exc_value, exc_tb):
+    def _hook(exc_type: type[BaseException], exc_value: BaseException,
+              exc_tb: TracebackType | None) -> None:
         if issubclass(exc_type, KeyboardInterrupt):
             previous(exc_type, exc_value, exc_tb)
             return
@@ -96,7 +99,7 @@ def install_excepthooks() -> None:
 
     previous_thread_hook = threading.excepthook
 
-    def _thread_hook(args):  # threading.ExceptHookArgs
+    def _thread_hook(args: threading.ExceptHookArgs) -> None:
         if args.exc_type is SystemExit:
             previous_thread_hook(args)
             return

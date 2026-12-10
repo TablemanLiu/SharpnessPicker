@@ -6,26 +6,50 @@ import shutil
 import numpy as np
 from PIL import Image as PILImage
 from PyQt5.QtCore import (
-    QEvent, QMimeData, QPoint, Qt, QTimer, pyqtSignal,
+    QEvent,
+    QMimeData,
+    QPoint,
+    Qt,
+    QTimer,
+    pyqtSignal,
 )
 from PyQt5.QtGui import QDrag, QImage, QPixmap
 from PyQt5.QtWidgets import (
-    QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget,
+    QApplication,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QVBoxLayout,
+    QWidget,
 )
 from qfluentwidgets import (
-    Action, BodyLabel, CaptionLabel, CardWidget, FluentIcon as FI,
-    InfoBar, InfoBarPosition, PrimarySplitPushButton, PushButton, RoundMenu, ScrollArea,
-    StrongBodyLabel, SubtitleLabel, TitleLabel, TogglePushButton, isDarkTheme,
+    Action,
+    BodyLabel,
+    CaptionLabel,
+    CardWidget,
+    InfoBar,
+    InfoBarPosition,
+    PrimarySplitPushButton,
+    PushButton,
+    RoundMenu,
+    ScrollArea,
+    StrongBodyLabel,
+    SubtitleLabel,
+    TitleLabel,
+    TogglePushButton,
+    isDarkTheme,
 )
+from qfluentwidgets import FluentIcon as FI
 
 from ..core.logging import get_logger
 from ..infra.imageio import load_thumb
+from ..infra.recycle import move_to_recycle_bin
+from ..infra.storage import load_batch_results
+from .preview_cache import _cache_evict, _full_res_stop, _start_preload_thread
+from .preview_dialog import FullPreviewDialog
 
 log = get_logger(__name__)
-
-from ..infra.storage import load_batch_results
-from .preview_cache import _full_res_stop, _start_preload_thread
-from .preview_dialog import FullPreviewDialog
 
 
 class RankingCard(CardWidget):
@@ -220,12 +244,10 @@ class RankingCard(CardWidget):
         if not os.path.exists(path):
             InfoBar.warning("提示", "文件已不存在", duration=2000, parent=self.window(), position=InfoBarPosition.TOP)
             return
-        from picker_gui import _full_res_cache
-        _full_res_cache.pop(path, None)
+        _cache_evict(path)
         # 按输出模式移动文件
         mode = RankingPage._delete_output_mode
         if mode == 1:
-            from picker_core import move_to_recycle_bin
             try: move_to_recycle_bin(path)
             except: pass
         else:

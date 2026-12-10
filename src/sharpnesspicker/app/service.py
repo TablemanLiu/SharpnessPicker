@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from ..core.constants import MAX_CONCURRENCY
 from ..core.logging import get_logger
 from ..infra.imageio import load_image_rgb
+from .params import ProcessingParams
 from .pipeline import RawSharpnessPicker
 
 log = get_logger(__name__)
@@ -99,7 +100,7 @@ class BatchHandle:
                  primer=None, on_file_done=None, on_finished=None, on_error=None):
         self.service = service
         self.files = list(files)
-        self.params = dict(params)
+        self.params = ProcessingParams.from_mapping(params)
         self.token = token
         self.picker = RawSharpnessPicker()
         self.results = []
@@ -117,12 +118,11 @@ class BatchHandle:
         self._cb_err = on_error
 
     # ── 内部流程 ──
-    def _apply_overrides(self, path):
-        p = dict(self.params)
-        # 参考图自身不参与偏移校正（保持旧语义：p != align_ref_path 才对齐）
-        if p.get('align_ref') is not None and p.get('align_ref_path') == path:
-            p['align_ref'] = None
-        return p
+    def _apply_overrides(self, path) -> ProcessingParams:
+        # 参考图自身不参与偏移校正（保持旧语义：path != align_ref_path 才对齐）
+        if self.params.align_ref_path == path:
+            return self.params.without_alignment()
+        return self.params
 
     def _submit_rest(self):
         with self._lock:
@@ -142,11 +142,14 @@ class BatchHandle:
         try:
             ref, ref_path, et_cache = self._primer()
             with self._lock:
+                changes = {}
                 if ref is not None:
-                    self.params['align_ref'] = ref
-                    self.params['align_ref_path'] = ref_path
+                    changes['align_ref'] = ref
+                    changes['align_ref_path'] = ref_path
                 if et_cache:
-                    self.params['et_cache'] = et_cache
+                    changes['et_cache'] = et_cache
+                if changes:
+                    self.params = self.params.overridden(**changes)
         except Exception as e:
             log.exception("前置作业失败: %s", e)
         self._submit_rest()
@@ -277,14 +280,14 @@ class ProcessingService:
         return h
 
     # ── 同步兼容入口（供撤销/追加等旧调用方使用）──
-    def process_files_sync(self, picker, file_paths, max_workers=4, cancel_flag=None,
-                           progress_callback=None, **params):
+    def process_files_sync(self, picker, file_paths, params: ProcessingParams,
+                           max_workers=4, cancel_flag=None, progress_callback=None):
         prev_desired = self._desired
         self.configure(desired=max_workers)
         try:
             token = CancellationToken()
             done_ev = threading.Event()
-            box = {'results': [], 'handle': None}
+            box: dict[str, object] = {'results': [], 'handle': None}
 
             def _fin(h, results):
                 box['results'] = results
@@ -294,7 +297,7 @@ class ProcessingService:
                 if progress_callback and res is not None:
                     progress_callback(done, total, res.get('name', ''))
 
-            h = self.submit(file_paths, dict(params), token=token,
+            h = self.submit(file_paths, params, token=token,
                             on_file_done=_file, on_finished=_fin)
             box['handle'] = h
             while not done_ev.wait(0.15):
@@ -303,8 +306,10 @@ class ProcessingService:
                     h.abort()
                     done_ev.wait(1.0)
                     break
-            picker.results = box['results']
-            return box['results']
+            results = box['results']
+            assert isinstance(results, list)
+            picker.results = results
+            return results
         finally:
             self.configure(desired=prev_desired)
 
@@ -319,23 +324,23 @@ class ProcessingService:
         except RuntimeError:
             pass  # 解释器退出中，静默丢弃
 
-    def _run_job(self, h, path, params):
+    def _run_job(self, h, path, params: ProcessingParams):
         if h.token.cancelled():
             h._on_job_done(path, None)
             return
         try:
             res = h.picker._process_one(
                 path,
-                manual_center=params.get('manual_center'),
-                crop_size=params.get('crop_size', 600),
-                detect_mode=params.get('detect_mode', 0),
-                use_exif=params.get('use_exif', True),
-                denoise_mode=params.get('denoise_mode', 0),
-                denoise_strength=params.get('denoise_strength', 5),
-                iso_auto=params.get('iso_auto', False),
-                iso_threshold=params.get('iso_threshold', 800),
-                align_ref=params.get('align_ref'),
-                et_cache=params.get('et_cache'),
+                manual_center=params.manual_center,
+                crop_size=params.crop_size,
+                detect_mode=params.detect_mode,
+                use_exif=params.use_exif,
+                denoise_mode=params.denoise_mode,
+                denoise_strength=params.denoise_strength,
+                iso_auto=params.iso_auto,
+                iso_threshold=params.iso_threshold,
+                align_ref=params.align_ref,
+                et_cache=params.et_cache,
                 token=h.token)
             h._on_job_done(path, res)
         except Exception:
@@ -344,4 +349,4 @@ class ProcessingService:
                 'path': path, 'name': os.path.basename(path),
                 'focus_point': (0, 0), 'exif_info': {},
                 'sharpness': -1, 'region': None,
-                'crop_size': params.get('crop_size', 600), 'error': True})
+                'crop_size': params.crop_size, 'error': True})

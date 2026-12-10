@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from sharpnesspicker.app.params import ProcessingParams
 from sharpnesspicker.app.pipeline import RawSharpnessPicker
 
 
@@ -29,8 +30,8 @@ def photo_pair(tmp_path):
 
 def test_process_files_ranks_sharp_first(photo_pair):
     picker = RawSharpnessPicker()
-    results = picker.process_files(photo_pair, crop_size=200, max_workers=2,
-                                   detect_mode=1, use_exif=False)
+    params = ProcessingParams(crop_size=200, detect_mode=1, use_exif=False)
+    results = picker.process_files(photo_pair, params, max_workers=2)
 
     assert len(results) == 2
     names = [r["name"] for r in results]
@@ -43,8 +44,8 @@ def test_process_files_ranks_sharp_first(photo_pair):
 def test_missing_exiftool_degrades_gracefully(photo_pair):
     """use_exif=True 但没有 ExifTool 时，走整图模式而不是抛异常。"""
     picker = RawSharpnessPicker()
-    results = picker.process_files(photo_pair[:1], crop_size=120, max_workers=1,
-                                   detect_mode=1, use_exif=True)
+    params = ProcessingParams(crop_size=120, detect_mode=1, use_exif=True)
+    results = picker.process_files(photo_pair[:1], params, max_workers=1)
     assert results and results[0]["sharpness"] >= 0
     assert results[0]["exif_success"] is False
 
@@ -53,6 +54,7 @@ def test_unreadable_file_marks_error(tmp_path):
     broken = tmp_path / "broken.png"
     broken.write_bytes(b"not an image")
     picker = RawSharpnessPicker()
-    results = picker.process_files([str(broken)], detect_mode=1, use_exif=False)
+    params = ProcessingParams(detect_mode=1, use_exif=False)
+    results = picker.process_files([str(broken)], params)
     assert results[0]["sharpness"] < 0
     assert results[0].get("error") is True

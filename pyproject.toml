@@ -32,6 +32,7 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "ruff>=0.6",
+    "mypy>=1.10",
     "pyinstaller>=6.0",
 ]
 
@@ -51,10 +52,29 @@ extend-exclude = ["src/sharpnesspicker/_vendor"]
 
 [tool.ruff.lint]
 # 1) E9/F63/F7/F82：语法错误、未定义名称、星号导入等“会直接炸”的问题
-# 2) F401：未使用导入（重构已清理干净，长期保持）
-# 单行多语句（E701/E702）等风格项待存量代码逐步格式化后再开。
-select = ["E9", "F63", "F7", "F82", "F401"]
+# 2) F401：未使用导入
+# 3) I：导入顺序；E402：模块级导入必须在语句之前（曾出现 log = ... 之后又 import 的情况）
+# 单行多语句（E701/E702）等纯风格项待逐步格式化后再开。
+select = ["E402", "E9", "F63", "F7", "F82", "F401", "I"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.mypy]
+python_version = "3.10"
+files = ["src/sharpnesspicker"]
+# 领域层与适配层要求完整标注；app/ui 仍有大量历史代码，先只做“顺带检查”
+disallow_untyped_defs = true
+check_untyped_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+
+[[tool.mypy.overrides]]
+module = ["rawpy", "qfluentwidgets.*", "PyQt5.*", "PyQt5"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["sharpnesspicker.app.*", "sharpnesspicker.ui.*", "sharpnesspicker.__main__"]
+disallow_untyped_defs = false
+check_untyped_defs = false

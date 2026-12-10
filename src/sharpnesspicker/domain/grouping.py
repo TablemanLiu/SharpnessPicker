@@ -25,7 +25,7 @@ def _dct_matrix(n: int) -> np.ndarray:
 _DCT_32: np.ndarray | None = None
 
 
-def phash_from_gray(pixels: np.ndarray, hash_size: int = _HASH_SIZE) -> int | None:
+def phash_from_gray(pixels: np.ndarray | None, hash_size: int = _HASH_SIZE) -> int | None:
     """32×32 灰度像素 → DCT 感知哈希（整数）。pixels 为 None 时返回 None。"""
     global _DCT_32
     if pixels is None:

@@ -17,6 +17,7 @@ sharpnesspicker                  # pip 安装后的 GUI 入口
 
 # 质量检查
 ruff check src
+mypy                             # 配置在 pyproject.toml
 pytest
 python scripts/smoke_test.py     # 离屏构建主窗口，验证导入与启动链路
 
@@ -60,6 +61,7 @@ src/sharpnesspicker/
 │   ├── memory.py        可用内存查询
 │   └── qt_image.py      numpy → QPixmap
 ├── app/                 用例编排
+│   ├── params.py        ProcessingParams：一次作业的全部参数（不可变）
 │   ├── pipeline.py      RawSharpnessPicker 门面 + 单张处理流程
 │   ├── service.py       全局线程池、CancellationToken、前置作业
 │   ├── batching.py      BatchInfo / BatchManager（Qt 信号桥）
@@ -77,6 +79,10 @@ src/sharpnesspicker/
 
 依赖方向只允许自上而下：`ui → app → domain / infra → core`。
 `domain/` 里出现 `from PyQt5` 就是设计事故（CI 靠单测能否离屏运行来间接约束）。
+
+界面控件 → 处理参数只在 `MainWindow._params_from_ui()` 一处发生，返回
+`app.params.ProcessingParams`（frozen dataclass）。新增设置项时改这一处 +
+`BatchInfo.start` 的调用即可，不要在各方法里重新读控件拼 dict。
 
 ## 关键设计
 
@@ -100,7 +106,8 @@ src/sharpnesspicker/
 
 ## 完成前必做
 
-- `ruff check src` 通过
+- `ruff check src` 通过（含导入顺序与 F401）
+- `mypy` 通过（core/domain/infra 要求完整标注）
 - `pytest` 通过（含端到端 `tests/test_pipeline.py`）
 - 改了 UI 就 `python scripts/smoke_test.py`；改完窗口相关代码建议再真机 `python -m sharpnesspicker` 跑一次
 - 不要声称完成，除非上面三项都验证过

@@ -11,4 +11,6 @@ def region_to_pixmap(region: np.ndarray, size: int) -> QPixmap:
     """numpy 区域数组 → 缩放 → QPixmap。"""
     arr = np.array(PILImage.fromarray(region).resize((size, size), PILImage.Resampling.NEAREST))
     h, w = arr.shape[:2]
-    return QPixmap.fromImage(QImage(arr.data, w, h, w * 3, QImage.Format_RGB888).copy())
+    # QImage 只接受 bytes-like，PyQt5 存根不接受 memoryview；data 实际可用
+    image = QImage(arr.data, w, h, w * 3, QImage.Format_RGB888)  # type: ignore[call-overload]
+    return QPixmap.fromImage(image.copy())

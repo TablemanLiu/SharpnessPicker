@@ -21,7 +21,7 @@ class _SHFILEOPSTRUCTW(ctypes.Structure):
         ("lpszProgressTitle", wintypes.LPCWSTR),
     ]
 
-def restore_from_recycle_bin(file_path):
+def restore_from_recycle_bin(file_path: str) -> bool:
     """从回收站还原文件到原位置, 成功返回 True"""
     import ctypes
 
@@ -36,7 +36,7 @@ def restore_from_recycle_bin(file_path):
     op.fFlags = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
     return ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) == 0
 
-def move_to_recycle_bin(file_path):
+def move_to_recycle_bin(file_path: str) -> bool:
     """将文件移动到 Windows 回收站, 成功返回 True"""
     import ctypes
 

@@ -25,11 +25,11 @@ except ImportError:  # pragma: no cover - 取决于安装环境
     RAWPY_AVAILABLE = False
 
 
-def is_raw(path) -> bool:
+def is_raw(path: str | Path) -> bool:
     return Path(path).suffix.lower() in RAW_EXTENSIONS
 
 
-def load_image_rgb(image_path) -> np.ndarray:
+def load_image_rgb(image_path: str | Path) -> np.ndarray:
     """加载任意图片为 RGB numpy 数组；RAW 走 rawpy，其余走 PIL（含 EXIF 方向纠正）。"""
     if is_raw(image_path) and RAWPY_AVAILABLE:
         with rawpy.imread(str(image_path)) as raw:
@@ -44,14 +44,14 @@ def load_image_rgb(image_path) -> np.ndarray:
         return np.array(pil.convert("RGB"))
 
 
-def load_gray_32(image_path) -> np.ndarray | None:
+def load_gray_32(image_path: str | Path) -> np.ndarray | None:
     """加载 32×32 灰度像素用于 pHash；RAW 用嵌入式 JPEG 缩略图（快约 10 倍）。"""
     if is_raw(image_path) and RAWPY_AVAILABLE:
         try:
             with rawpy.imread(str(image_path)) as raw:
                 try:
                     thumb = raw.extract_thumb()
-                    pil = PILImage.open(io.BytesIO(thumb.data)).convert("L")
+                    pil: PILImage.Image = PILImage.open(io.BytesIO(thumb.data)).convert("L")
                 except Exception:
                     rgb = raw.postprocess(use_camera_wb=True, half_size=True, output_bps=8)
                     pil = PILImage.fromarray(rgb).convert("L")
@@ -78,7 +78,7 @@ def load_gray_32(image_path) -> np.ndarray | None:
         return None
 
 
-def region_to_base64(region, size: int = 400) -> str:
+def region_to_base64(region: np.ndarray, size: int = 400) -> str:
     """numpy 区域 → 缩放 → JPEG → base64。"""
     buf = io.BytesIO()
     PILImage.fromarray(region).resize((size, size), PILImage.Resampling.LANCZOS).save(
@@ -105,15 +105,15 @@ class ThumbCache:
         self._max = max_entries
         self._evict = evict
 
-    def has(self, path, size: int) -> bool:
+    def has(self, path: str | Path, size: int) -> bool:
         with self._lock:
             return (str(path), size) in self._data
 
-    def get(self, path, size: int):
+    def get(self, path: str | Path, size: int) -> np.ndarray | None | object:
         with self._lock:
             return self._data.get((str(path), size), _MISSING)
 
-    def put(self, path, size: int, arr) -> None:
+    def put(self, path: str | Path, size: int, arr: np.ndarray | None) -> None:
         with self._lock:
             if len(self._data) > self._max:
                 for key in list(self._data)[: self._evict]:
@@ -129,12 +129,12 @@ _MISSING = object()
 _thumbs = ThumbCache()
 
 
-def has_thumb(path, size: int) -> bool:
+def has_thumb(path: str | Path, size: int) -> bool:
     """缩略图是否已在内存缓存中（不触发解码，供界面线程快速判断）。"""
     return _thumbs.has(path, size)
 
 
-def load_thumb(path, size: int, result: dict | None = None):
+def load_thumb(path: str | Path, size: int, result: dict | None = None) -> np.ndarray | None:
     """加载图片为居中裁切的正方形缩略图，RAW 用嵌入式 JPEG 加速，两级缓存。
 
     慢速解码在锁外进行：后台预热线程工作时不会阻塞界面线程的缓存查询。
@@ -142,7 +142,7 @@ def load_thumb(path, size: int, result: dict | None = None):
     """
     cached = _thumbs.get(path, size)
     if cached is not _MISSING:
-        return cached
+        return cached  # type: ignore[return-value]  # 缓存值要么是数组要么是 None
 
     if result and result.get("full_thumb"):
         arr = base64_to_region(result["full_thumb"])
@@ -158,6 +158,7 @@ def load_thumb(path, size: int, result: dict | None = None):
             _thumbs.put(path, size, arr)
             return arr
 
+    pil: PILImage.Image
     if is_raw(path) and RAWPY_AVAILABLE:
         try:
             with rawpy.imread(str(path)) as raw:

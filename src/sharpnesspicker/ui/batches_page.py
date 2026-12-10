@@ -4,22 +4,38 @@ import os
 import time
 
 from PyQt5.QtCore import (
-    QEvent, Qt, QTimer, pyqtSignal,
+    QEvent,
+    Qt,
+    QTimer,
+    pyqtSignal,
 )
 from PyQt5.QtGui import QIcon, QImage, QPixmap
 from PyQt5.QtWidgets import (
-    QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QVBoxLayout,
+    QWidget,
 )
 from qfluentwidgets import (
-    CaptionLabel, CardWidget, FluentIcon as FI,
-    InfoBar, InfoBarPosition, PrimaryPushButton,
-    PushButton, ScrollArea,
-    StrongBodyLabel, TitleLabel, TogglePushButton,
+    CaptionLabel,
+    CardWidget,
+    InfoBar,
+    InfoBarPosition,
+    PrimaryPushButton,
+    PushButton,
+    ScrollArea,
+    StrongBodyLabel,
+    TitleLabel,
+    TogglePushButton,
+)
+from qfluentwidgets import (
+    FluentIcon as FI,
 )
 
 from ..core.logging import get_logger
 from ..infra.imageio import has_thumb, load_thumb
-
 from .ranking import RankingPage
 
 log = get_logger(__name__)

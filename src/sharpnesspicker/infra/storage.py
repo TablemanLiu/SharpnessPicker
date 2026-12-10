@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..core.logging import get_logger
 from ..core.paths import batches_dir, ensure_dir
 from .imageio import base64_to_region, region_to_base64
 from .qt_image import region_to_pixmap
+
+if TYPE_CHECKING:  # 仅用于类型标注，避免 infra → app 的运行时依赖
+    from ..app.batching import BatchInfo, BatchManager
 
 log = get_logger(__name__)
 
@@ -90,7 +94,7 @@ def _serialize_result(result: dict) -> dict:
     return entry
 
 
-def save_batches(bm, dirty_only: bool = False) -> None:
+def save_batches(bm: "BatchManager", dirty_only: bool = False) -> None:
     """写入索引 + 各批次结果文件。
 
     dirty_only=True（定时自动保存）时只重新序列化有改动的批次：未改动的
@@ -124,6 +128,7 @@ def save_batches(bm, dirty_only: bool = False) -> None:
                 }
                 batch._idx_entry = entry
                 batch._dirty = False
+            assert entry is not None  # 上面的分支保证了这一点
             index.append(entry)
         elif entry is not None:
             # 结果尚未载入内存：磁盘文件已是最新，只同步状态字段
@@ -163,7 +168,7 @@ def load_batch_index() -> list[dict]:
     return []
 
 
-def load_batch_results(info) -> list[dict]:
+def load_batch_results(info: "BatchInfo") -> list[dict]:
     """从独立结果文件加载某个批次的完整结果（按需调用）。"""
     path = batches_dir() / f"{RESULT_PREFIX}{info.id}.json"
     try:

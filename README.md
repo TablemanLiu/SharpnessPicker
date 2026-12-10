@@ -49,7 +49,8 @@ python -m sharpnesspicker        # 或：python main.py
 ## 开发
 
 ```bash
-ruff check src               # 静态检查
+ruff check src               # 静态检查（含导入顺序）
+mypy                         # 类型检查
 pytest                       # 单元测试 + 端到端管线测试
 python scripts/smoke_test.py  # 离屏构建主窗口，验证启动链路
 ```

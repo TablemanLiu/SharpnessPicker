@@ -1,16 +1,29 @@
 from __future__ import annotations
 
-
 from PyQt5.QtCore import (
-    Qt, QTimer, pyqtSignal,
+    Qt,
+    QTimer,
+    pyqtSignal,
 )
 from PyQt5.QtWidgets import (
-    QFileDialog, QFrame, QHBoxLayout, QVBoxLayout,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QVBoxLayout,
 )
 from qfluentwidgets import (
-    BodyLabel, CaptionLabel, CardWidget, ComboBox, FluentIcon as FI,
+    BodyLabel,
+    CaptionLabel,
+    CardWidget,
+    ComboBox,
     PrimaryPushButton,
-    ProgressBar, PushButton, Slider, TitleLabel,
+    ProgressBar,
+    PushButton,
+    Slider,
+    TitleLabel,
+)
+from qfluentwidgets import (
+    FluentIcon as FI,
 )
 
 from ..core.logging import get_logger

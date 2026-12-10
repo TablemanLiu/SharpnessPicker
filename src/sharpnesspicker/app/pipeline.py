@@ -21,6 +21,7 @@ from ..domain import scoring as scoring_mod
 from ..infra import exiftool, fs, memory
 from ..infra.imageio import load_image_rgb
 from .concurrency import DynamicSemaphore
+from .params import ProcessingParams
 
 log = get_logger(__name__)
 
@@ -226,27 +227,19 @@ class RawSharpnessPicker:
                     'focus_point': (0, 0), 'exif_info': {},
                     'sharpness': -1, 'region': None,
                     'crop_size': crop_size, 'error': True}
-    def process_files(self, file_paths, progress_callback=None, manual_center=None,
-                      cancel_flag=None, crop_size=600, max_workers=4, detect_mode=0, use_exif=True,
-                      denoise_mode=0, denoise_strength=5,
-                      iso_auto=False, iso_threshold=800,
-                      align_ref=None, align_ref_path=None,
-                      et_cache=None):
-        """同步兼容入口：委托给全局 ProcessingService 统一调度。"""
+
+    def process_files(self, file_paths, params=None, max_workers=4,
+                      progress_callback=None, cancel_flag=None):
+        """同步入口：阻塞等待全部完成，结果写入 self.results 并返回。
+
+        仅供撤销/追加这类必须拿到结果的旧调用方使用；批量扫描请走
+        ProcessingService.submit 的异步接口。
+        """
         from .service import ProcessingService
-        svc = ProcessingService.instance()
-        params = dict(crop_size=crop_size, manual_center=manual_center,
-                      detect_mode=detect_mode, use_exif=use_exif,
-                      denoise_mode=denoise_mode, denoise_strength=denoise_strength,
-                      iso_auto=iso_auto, iso_threshold=iso_threshold)
-        if align_ref is not None:
-            params['align_ref'] = align_ref
-            params['align_ref_path'] = align_ref_path
-        if et_cache:
-            params['et_cache'] = et_cache
-        return svc.process_files_sync(self, file_paths, max_workers=max_workers,
-                                      cancel_flag=cancel_flag,
-                                      progress_callback=progress_callback, **params)
+
+        return ProcessingService.instance().process_files_sync(
+            self, file_paths, ProcessingParams.from_mapping(params) if params else ProcessingParams(),
+            max_workers=max_workers, cancel_flag=cancel_flag, progress_callback=progress_callback)
 
     def keep_sharpest_only(self, output_mode=0, custom_path=None, keep_n=1):
         """保留前 keep_n 张，其余按 output_mode 移走（见 infra.fs）。"""

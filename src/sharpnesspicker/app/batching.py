@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import QApplication
 from ..core.logging import get_logger
 from ..infra.imageio import base64_to_region
 from ..infra.qt_image import region_to_pixmap
+from .params import ProcessingParams
 from .pipeline import RawSharpnessPicker
 from .service import CancellationToken, ProcessingService, build_align_primer
 
@@ -44,19 +45,18 @@ class BatchInfo:
         self.timestamp = time.time()
         self.error_msg = ""
         self.kept = False  # 是否已执行「仅保留最清晰」
+        self.champion = ""  # 冠军文件名（历史批次从索引恢复时填充）
         self._dirty = True      # 新批次需要持久化；从磁盘恢复后置 False
         self._idx_entry = None  # 已保存的索引条目缓存（自动保存时复用）
         self._cancel = CancellationToken()
         self._handle = None
         self._sigs = None
 
-    def start(self, progress_cb, done_cb, error_cb, max_workers=4,
-              detect_mode=0, use_exif=True,
-              denoise_mode=0, denoise_strength=5,
-              iso_auto=False, iso_threshold=800,
-              want_align_ref=False, on_file=None):
+    def start(self, progress_cb, done_cb, error_cb, params: ProcessingParams,
+              max_workers=4, want_align_ref=False, on_file=None):
         """提交到全局 ProcessingService（替代旧 ProcessWorker 线程）。
 
+        params: 界面采集的处理参数；批次自带的 crop_size / manual_center 优先。
         want_align_ref: 需要偏移校正时，由服务的前置作业预计算参考区域。
         on_file: 每完成一张的增量回调（GUI 线程），用于逐卡上屏。
         """
@@ -74,16 +74,15 @@ class BatchInfo:
         s.finished.connect(lambda r: self._on_done(r, done_cb))
         s.failed.connect(lambda m: self._on_error(m, error_cb))
 
-        params = dict(crop_size=self.crop_size, manual_center=self.manual_center,
-                      detect_mode=detect_mode, use_exif=use_exif,
-                      denoise_mode=denoise_mode, denoise_strength=denoise_strength,
-                      iso_auto=iso_auto, iso_threshold=iso_threshold)
+        # 批次自身的裁切尺寸与手动对焦点覆盖界面默认值
+        params = params.overridden(crop_size=self.crop_size,
+                                   manual_center=self.manual_center)
         svc = ProcessingService.instance()
         svc.configure(desired=max_workers)
         primer = None
         if want_align_ref:
             primer = build_align_primer(self.picker, self.files,
-                                        self.manual_center, self.crop_size, use_exif)
+                                        self.manual_center, self.crop_size, params.use_exif)
 
         def _file(h, res, done, total):
             if res is not None:

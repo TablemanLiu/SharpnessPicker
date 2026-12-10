@@ -6,24 +6,53 @@ import threading
 import time
 
 from PyQt5.QtCore import (
-    QEvent, Qt, QTimer, pyqtSignal,
+    QEvent,
+    Qt,
+    QTimer,
+    pyqtSignal,
 )
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import (
-    QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QVBoxLayout, QWidget,
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QVBoxLayout,
+    QWidget,
 )
 from qfluentwidgets import (
-    BodyLabel, ComboBoxSettingCard, FluentIcon as FI,
-    HyperlinkCard, LineEdit, MSFluentTitleBar, NavigationInterface,
-    NavigationItemPosition, PushButton, RangeSettingCard, ScrollArea,
-    SettingCardGroup, SubtitleLabel, SwitchSettingCard, Theme, TitleLabel, setTheme,
+    BodyLabel,
+    ComboBoxSettingCard,
+    HyperlinkCard,
+    LineEdit,
+    MSFluentTitleBar,
+    NavigationInterface,
+    NavigationItemPosition,
+    PushButton,
+    RangeSettingCard,
+    ScrollArea,
+    SettingCardGroup,
+    SubtitleLabel,
+    SwitchSettingCard,
+    Theme,
+    TitleLabel,
+    setTheme,
+)
+from qfluentwidgets import (
+    FluentIcon as FI,
 )
 from qfluentwidgets.common.config import (
-    ConfigItem, OptionsConfigItem, OptionsValidator, RangeConfigItem, RangeValidator,
+    ConfigItem,
+    OptionsConfigItem,
+    OptionsValidator,
+    RangeConfigItem,
+    RangeValidator,
 )
 from qfluentwidgets.window.fluent_window import FluentWindowBase
 
 from ..app.batching import BatchManager
+from ..app.params import DETECT_FULL_IMAGE, DETECT_MANUAL, ProcessingParams
 from ..app.pipeline import RawSharpnessPicker
 from ..app.service import CancellationToken, ProcessingService, build_align_primer
 from ..app.workers import PhashWorker
@@ -625,24 +654,13 @@ class MainWindow(FluentWindowBase):
             self.all_batches_page.refresh()
 
         mw = int(self._workers_card.comboBox.currentText())
-        if manual_center:
-            detect_mode = 0
-        else:
-            detect_mode = 0 if self._detect_card.comboBox.currentIndex() == 1 else 1
-        use_exif = not self._no_exif_card.switchButton.isChecked()
-        dnm = self._denoise_card.comboBox.currentIndex()
-        dns = self._denoise_strength_card.slider.value()
-        iso_a = self._iso_denoise_card.switchButton.isChecked()
-        iso_t = self._iso_threshold_card.slider.value()
-        # 偏移校正参考区域由服务的前置作业统一预计算（单一实现）
-        want_align = bool(supported) and (
-            self._align_card.switchButton.isChecked() if manual_center
-            else self._align_auto_card.switchButton.isChecked())
-        batch.start(on_progress, on_done, on_error, max_workers=mw,
-                    use_exif=use_exif, detect_mode=detect_mode,
-                    denoise_mode=dnm, denoise_strength=dns,
-                    iso_auto=iso_a, iso_threshold=iso_t,
-                    want_align_ref=want_align, on_file=on_file)
+        # 手动框选时一定是 detect_mode=0（有确定的中心点）
+        detect_mode = DETECT_MANUAL if manual_center else self._detect_mode_from_ui()
+        params = self._params_from_ui(manual_center=manual_center, crop_size=crop,
+                                      detect_mode=detect_mode)
+        batch.start(on_progress, on_done, on_error, params, max_workers=mw,
+                    want_align_ref=bool(supported) and self._wants_alignment(manual_center),
+                    on_file=on_file)
 
     def _on_manual_for_exif_fail(self, bid, failed_results):
         if not failed_results: return
@@ -766,29 +784,20 @@ class MainWindow(FluentWindowBase):
             self._scan_warning = _notify('warning', "提示",f"正在处理 {n_groups} 组照片，不建议操作界面", duration=-1, parent=self)
         QApplication.processEvents()
         mw = int(self._workers_card.comboBox.currentText())
-        detect_mode = 0 if self._detect_card.comboBox.currentIndex() == 1 else 1
-        use_exif = not self._no_exif_card.switchButton.isChecked()
-        dnm = self._denoise_card.comboBox.currentIndex()
-        dns = self._denoise_strength_card.slider.value()
-        iso_a = self._iso_denoise_card.switchButton.isChecked()
-        iso_t = self._iso_threshold_card.slider.value()
-        crop = self._dash.crop_size
-        _align_on = self._align_auto_card.switchButton.isChecked()
+        params = self._params_from_ui()
+        align_on = self._wants_alignment(None)  # 自动扫描没有手动中心点
 
         svc = ProcessingService.instance()
         svc.configure(desired=mw)
-        base_params = dict(crop_size=crop, detect_mode=detect_mode, use_exif=use_exif,
-                           denoise_mode=dnm, denoise_strength=dns,
-                           iso_auto=iso_a, iso_threshold=iso_t)
         for idx, group in enumerate(valid):
             primer = build_align_primer(RawSharpnessPicker(), group, None,
-                                        crop, use_exif) if _align_on else None
+                                        params.crop_size, params.use_exif) if align_on else None
 
             def _fin(h, results, _idx=idx):
                 if not h.token.cancelled():
                     self._group_results[_idx] = results
 
-            svc.submit(group, dict(base_params), token=self._scan_token,
+            svc.submit(group, params, token=self._scan_token,
                        primer=primer,
                        on_file_done=lambda h, res, d, t: self._on_scan_file_tick(),
                        on_finished=_fin)
@@ -974,27 +983,47 @@ class MainWindow(FluentWindowBase):
             self.all_batches_page.refresh()
 
         mw = int(self._workers_card.comboBox.currentText())
-        dnm = self._denoise_card.comboBox.currentIndex()
-        dns = self._denoise_strength_card.slider.value()
-        iso_a = self._iso_denoise_card.switchButton.isChecked()
-        iso_t = self._iso_threshold_card.slider.value()
         _re_t = time.time()
-        # Patch on_done to add timing
         _orig_done = on_done
+
         def _timed_done(bid, results):
             log.debug("[计时] 重新批处理完成: %.2f 秒", time.time() - _re_t)
             _orig_done(bid, results)
-        detect_mode = 0 if self._detect_card.comboBox.currentIndex() == 1 else 1
-        use_exif = not self._no_exif_card.switchButton.isChecked()
-        # 偏移校正参考区域由服务的前置作业统一预计算（单一实现）
-        want_align = bool(b.files) and (
-            self._align_card.switchButton.isChecked() if b.manual_center
-            else self._align_auto_card.switchButton.isChecked())
-        b.start(on_progress, _timed_done, on_error, max_workers=mw,
-                detect_mode=detect_mode, use_exif=use_exif,
-                denoise_mode=dnm, denoise_strength=dns,
-                iso_auto=iso_a, iso_threshold=iso_t,
-                want_align_ref=want_align, on_file=on_file)
+
+        # 手动中心点优先决定检测模式；裁切尺寸用批次自己的（可能被框选改过）
+        detect_mode = DETECT_MANUAL if b.manual_center else self._detect_mode_from_ui()
+        params = self._params_from_ui(manual_center=b.manual_center,
+                                      crop_size=b.crop_size, detect_mode=detect_mode)
+        b.start(on_progress, _timed_done, on_error, params, max_workers=mw,
+                want_align_ref=bool(b.files) and self._wants_alignment(b.manual_center),
+                on_file=on_file)
+
+    def _detect_mode_from_ui(self) -> int:
+        """设置页「手动框选」对应 detect_mode=0，其余为整图模式 1。"""
+        return DETECT_MANUAL if self._detect_card.comboBox.currentIndex() == 1 else DETECT_FULL_IMAGE
+
+    def _params_from_ui(self, *, manual_center=None, crop_size=None,
+                        detect_mode=None) -> ProcessingParams:
+        """从设置区采集一次处理参数。
+
+        这是界面控件 → 领域参数的唯一映射点：以前这段读取在 6 个方法里各抄一份，
+        加一个开关就要改 6 处，且字段名拼错只有运行时才暴露。
+        """
+        return ProcessingParams(
+            crop_size=self._dash.crop_size if crop_size is None else crop_size,
+            manual_center=manual_center,
+            detect_mode=self._detect_mode_from_ui() if detect_mode is None else detect_mode,
+            use_exif=not self._no_exif_card.switchButton.isChecked(),
+            denoise_mode=self._denoise_card.comboBox.currentIndex(),
+            denoise_strength=self._denoise_strength_card.slider.value(),
+            iso_auto=self._iso_denoise_card.switchButton.isChecked(),
+            iso_threshold=self._iso_threshold_card.slider.value(),
+        )
+
+    def _wants_alignment(self, manual_center) -> bool:
+        """手动模式下看「手动框选」开关，自动模式看「自动对齐」开关。"""
+        card = self._align_card if manual_center else self._align_auto_card
+        return card.switchButton.isChecked()
 
     def _output_config(self):
         """读取当前输出模式配置"""
@@ -1038,8 +1067,9 @@ class MainWindow(FluentWindowBase):
                 b._dirty = True
                 if b.results:
                     picker = RawSharpnessPicker()
-                    new = picker.process_files([path], crop_size=b.crop_size, max_workers=1,
-                                                use_exif=not self._no_exif_card.switchButton.isChecked())
+                    params = self._params_from_ui(manual_center=b.manual_center,
+                                                  crop_size=b.crop_size)
+                    new = picker.process_files([path], params, max_workers=1)
                     if new:
                         nr = new[0]; b.results.append(nr)
                         b.results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
@@ -1093,18 +1123,12 @@ class MainWindow(FluentWindowBase):
         b.files.extend(new_files); b.kept = False; b._dirty = True
         old_results = list(b.results)
         picker = RawSharpnessPicker()
-        detect_mode = 0 if self._detect_card.comboBox.currentIndex() == 1 else 1
-        use_exif = not self._no_exif_card.switchButton.isChecked()
-        dnm = self._denoise_card.comboBox.currentIndex()
-        dns = self._denoise_strength_card.slider.value()
-        iso_a = self._iso_denoise_card.switchButton.isChecked()
-        iso_t = self._iso_threshold_card.slider.value()
-        new_results = picker.process_files(new_files, crop_size=b.crop_size,
-                                            manual_center=b.manual_center,
-                                            max_workers=int(self._workers_card.comboBox.currentText()),
-                                            detect_mode=detect_mode, use_exif=use_exif,
-                                            denoise_mode=dnm, denoise_strength=dns,
-                    iso_auto=iso_a, iso_threshold=iso_t)
+        detect_mode = DETECT_MANUAL if b.manual_center else self._detect_mode_from_ui()
+        params = self._params_from_ui(manual_center=b.manual_center,
+                                      crop_size=b.crop_size, detect_mode=detect_mode)
+        new_results = picker.process_files(
+            new_files, params,
+            max_workers=int(self._workers_card.comboBox.currentText()))
         all_results = old_results + new_results
         all_results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
         b.results = all_results; b.picker.results = all_results
