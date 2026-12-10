@@ -1,76 +1,45 @@
-# SharpnessPicker - 从多张相似照片中自动挑选最清晰的一张
-# Copyright (C) 2025 TablemanLiu
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+from __future__ import annotations
 
-import sys, os, time, json, shutil, threading, base64, io
-os.environ['QWIDGETS_TIPS'] = '0'
-import numpy as np
-from pathlib import Path
-from PIL import Image as PILImage
+import os
+import shutil
+import threading
+import time
 
-try:
-    import rawpy; RAWPY_AVAILABLE = True
-except ImportError:
-    RAWPY_AVAILABLE = False
-
-from PyQt5.QtWidgets import (
-    QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
-    QStackedWidget, QFrame, QLabel, QFileDialog, QPushButton,
-    QGraphicsView, QGraphicsScene, QDialog, QScrollArea, QComboBox
-)
 from PyQt5.QtCore import (
-    Qt, pyqtSignal, QThread, QTimer, QMimeData, QPoint, QSize, QRect, QRectF, QEvent
+    QEvent, Qt, QTimer, pyqtSignal,
 )
-from PyQt5.QtGui import (
-    QPixmap, QImage, QDrag, QColor, QFont, QIcon, QPen, QPalette
+from PyQt5.QtGui import QIcon
+from PyQt5.QtWidgets import (
+    QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QVBoxLayout, QWidget,
 )
-
 from qfluentwidgets import (
-    PushButton, PrimaryPushButton, CardWidget, Slider, ProgressBar, ScrollArea,
-    InfoBar, InfoBarPosition, setTheme, Theme, FluentIcon as FI,
-    TitleLabel, BodyLabel, CaptionLabel, StrongBodyLabel, SubtitleLabel,
-    SwitchButton, setThemeColor, NavigationInterface, NavigationItemPosition, MSFluentTitleBar,
-    SettingCardGroup, SwitchSettingCard, ComboBoxSettingCard, RangeSettingCard,
-    HyperlinkCard, RoundMenu, Action, isDarkTheme, LineEdit, ComboBox, TogglePushButton
+    BodyLabel, ComboBoxSettingCard, FluentIcon as FI,
+    HyperlinkCard, LineEdit, MSFluentTitleBar, NavigationInterface,
+    NavigationItemPosition, PushButton, RangeSettingCard, ScrollArea,
+    SettingCardGroup, SubtitleLabel, SwitchSettingCard, Theme, TitleLabel, setTheme,
 )
-
+from qfluentwidgets.common.config import (
+    ConfigItem, OptionsConfigItem, OptionsValidator, RangeConfigItem, RangeValidator,
+)
 from qfluentwidgets.window.fluent_window import FluentWindowBase
-from qfluentwidgets.common.config import OptionsConfigItem, RangeConfigItem, ConfigItem, OptionsValidator, RangeValidator
 
-from picker_core import (RawSharpnessPicker, _load_thumb_fast,
-    region_to_pixmap, region_to_base64, base64_to_region,
-    move_to_recycle_bin, restore_from_recycle_bin,
-)
-from picker_models import (BatchInfo, BatchManager,
-    _app_dir, _data_dir, _batches_dir,
-    save_batches, load_batches, load_batch_results,
-    load_settings, save_settings, _close_warning,
-)
-from picker_workers import PhashWorker
-from picker_service import (ProcessingService, CancellationToken,
-    build_align_primer,
-)
-from picker_gui import (RankingCard, RankingPage, DashboardPage,
-    AllBatchesPage, FullPreviewDialog, ManualSelectDialog,
-)
+from ..app.batching import BatchManager
+from ..app.pipeline import RawSharpnessPicker
+from ..app.service import CancellationToken, ProcessingService, build_align_primer
+from ..app.workers import PhashWorker
+from ..core.logging import get_logger
+from ..infra.qt_image import region_to_pixmap
+from ..infra.recycle import restore_from_recycle_bin
+from ..infra.storage import load_batch_results
+from .batches_page import AllBatchesPage
+from .dashboard import DashboardPage
+from .manual_dialog import ManualSelectDialog
+from .notify import _close_warning, _notify
+from .preview_dialog import FullPreviewDialog
+from .ranking import RankingPage
 
-def _notify(level, title, content, parent=None, duration=2000):
-    """统一通知，位置固定在 TOP，返回 InfoBar 实例"""
-    cls = {'info': InfoBar.info, 'success': InfoBar.success,
-           'warning': InfoBar.warning, 'error': InfoBar.error}[level]
-    return cls(title, content, duration=duration, parent=parent, position=InfoBarPosition.TOP)
+log = get_logger(__name__)
+
 
 class MainWindow(FluentWindowBase):
     _scan_group_done = pyqtSignal(int, int)  # done, total, 线程安全地更新 UI
@@ -138,7 +107,7 @@ class MainWindow(FluentWindowBase):
         self._scan_active = False
         cancelled = bool(getattr(self, '_scan_token', None) and self._scan_token.cancelled())
         self._dash.set_processing(False)
-        print(f"[计时] 文件夹扫描处理完成: {time.time() - self._folder_start_t:.2f} 秒")
+        log.debug("[计时] 文件夹扫描处理完成: %.2f 秒", time.time() - self._folder_start_t)
         self._dash.folder_btn.setEnabled(True)
         _close_warning(self)
         if cancelled or not getattr(self, '_valid_groups', None):
@@ -265,7 +234,6 @@ class MainWindow(FluentWindowBase):
         sl.addWidget(_tl)
         sl.addSpacing(4)
 
-        import winsound
 
         # ── 外观 ──
         themes = ["深色", "浅色", "跟随系统"]
@@ -636,7 +604,7 @@ class MainWindow(FluentWindowBase):
                 ranking.add_result_card(res)
         def on_done(bid, results):
             self._dash.set_processing(False)
-            print(f"[计时] 批次 {name} 处理完成: {time.time() - _batch_start_t:.2f} 秒")
+            log.debug("[计时] 批次 %s 处理完成: %.2f 秒", name, time.time() - _batch_start_t)
             b = self._bm.get(bid)
             if bid in self._batch_pages:
                 _, ranking = self._batch_pages[bid]; ranking.set_results(results)
@@ -1014,7 +982,7 @@ class MainWindow(FluentWindowBase):
         # Patch on_done to add timing
         _orig_done = on_done
         def _timed_done(bid, results):
-            print(f"[计时] 重新批处理完成: {time.time() - _re_t:.2f} 秒")
+            log.debug("[计时] 重新批处理完成: %.2f 秒", time.time() - _re_t)
             _orig_done(bid, results)
         detect_mode = 0 if self._detect_card.comboBox.currentIndex() == 1 else 1
         use_exif = not self._no_exif_card.switchButton.isChecked()
@@ -1060,7 +1028,6 @@ class MainWindow(FluentWindowBase):
             b = self._bm.get(bid)
             # 先还原文件（回收站 → 原位 或 待删除 → 原位）
             if not os.path.exists(path):
-                from picker_core import restore_from_recycle_bin
                 if not restore_from_recycle_bin(path):
                     # 回收站失败，检查待删除目录
                     trash = os.path.join(os.path.dirname(path), "待删除", os.path.basename(path))
@@ -1106,24 +1073,12 @@ class MainWindow(FluentWindowBase):
         if dlg.exec_() != QDialog.Accepted or not dlg.result():
             return
         cx, cy, _ = dlg.result()
+        # 重新框选走异步批次重算，结果由 _on_reprocess_batch 的回调刷新到排名页；
+        # 原实现在此处还有一段 `nr = new[0]` 的同步收尾代码（new 从未定义），
+        # 一执行就抛 NameError，且与异步结果相互覆盖，已删除。
         self._on_reprocess_batch(batch_id, cx=cx, cy=cy)
-        nr = new[0]
-        # 更新 batch.results 中对应项
-        for i, r in enumerate(b.results):
-            if r['path'] == path:
-                b.results[i] = nr
-                break
-        else:
-            b.results.append(nr)
-        b.results.sort(key=lambda r: r.get('sharpness', 0), reverse=True)
-        b.picker.results = b.results
-        if batch_id in self._batch_pages:
-            _, ranking = self._batch_pages[batch_id]
-            ranking.set_results(b.results)
-        self.all_batches_page.refresh()
-        if self._jump_card.switchButton.isChecked():
-            self._on_batch_selected(batch_id)
-        _notify('success', "完成",f"已重新框选: {os.path.basename(path)}", duration=2000, parent=self)
+        _notify('success', "已提交", f"正在重新框选: {os.path.basename(path)}",
+                duration=2000, parent=self)
 
     def _add_new_files_to_batch(self, batch_id, supported):
         """通用：去重、处理、更新排名"""
@@ -1409,300 +1364,3 @@ def _reload_thumbs(win, mode):
             QApplication.processEvents()
     win.all_batches_page.refresh()
 
-def main():
-    settings = load_settings()
-    theme_str = settings.get('theme', 'auto')
-    theme_map = {'dark': Theme.DARK, 'light': Theme.LIGHT, 'auto': Theme.AUTO}
-    start_theme = theme_map.get(theme_str, Theme.AUTO)
-
-    # 启用高 DPI 缩放
-    QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
-    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
-    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
-
-    app = QApplication(sys.argv)
-    setTheme(start_theme); setThemeColor("#00ed64")
-
-    # ── EXE 启动检查：是否放在单独文件夹 ──
-    if getattr(sys, 'frozen', False):
-        exe_dir = os.path.dirname(sys.executable)
-        try:
-            other = [f for f in os.listdir(exe_dir)
-                     if f != 'data' and not f.lower().endswith('.exe')
-                     and f not in ('icon', 'audio', 'exiftool-13.58_64', '__pycache__')]
-            if other:
-                from qfluentwidgets import Dialog
-                _dlg = Dialog("建议", "将本 exe 文件放在单独的文件夹中运行", None)
-                _dlg.yesButton.setText("知道了")
-                _dlg.cancelButton.hide()
-                _dlg.exec_()
-        except Exception:
-            pass
-
-    # 按屏幕 DPI 缩放字体，2K/4K 屏不会太小
-    screen = app.primaryScreen()
-    if screen:
-        dpi = screen.logicalDotsPerInch()
-        scale = max(1.0, dpi / 96.0)
-        font = app.font()
-        font.setPointSizeF(font.pointSizeF() * scale)
-        app.setFont(font)
-    app.setStyleSheet("""
-        QComboBox QAbstractItemView { background: palette(window); border: none; outline: none; }
-        QScrollBar:vertical { width: 8px; background: transparent; border: none; margin: 0; }
-        QScrollBar::handle:vertical { background: #3a3a3e; border-radius: 4px; min-height: 30px; }
-        QScrollBar::handle:vertical:hover { background: #5a5a5e; }
-        QScrollBar::sub-line:vertical, QScrollBar::add-line:vertical { height: 0px; border: none; }
-        QScrollBar::sub-page:vertical, QScrollBar::add-page:vertical { background: transparent; }
-        QScrollBar:horizontal { height: 8px; background: transparent; border: none; }
-        QScrollBar::handle:horizontal { background: #3a3a3e; border-radius: 4px; min-width: 30px; }
-        QScrollBar::handle:horizontal:hover { background: #5a5a5e; }
-        QScrollBar::sub-line:horizontal, QScrollBar::add-line:horizontal { width: 0px; border: none; }
-        QScrollBar::sub-page:horizontal, QScrollBar::add-page:horizontal { background: transparent; }
-    """)
-    icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon", "SharpnessPicker.ico")
-    if os.path.exists(icon_path): app.setWindowIcon(QIcon(icon_path))
-
-    from PyQt5.QtWidgets import QShortcut
-    from PyQt5.QtGui import QKeySequence, QKeyEvent
-    window = MainWindow()
-    window._settings = settings
-    window.show()
-    QShortcut(QKeySequence("Ctrl+Up"), window).activated.connect(lambda: window._on_nav_batch(-1))
-    QShortcut(QKeySequence("Ctrl+Down"), window).activated.connect(lambda: window._on_nav_batch(1))
-    QShortcut(QKeySequence("Ctrl+Shift+F"), window).activated.connect(
-        lambda: window._dash.select_btn.click())
-    QShortcut(QKeySequence("Ctrl+F"), window).activated.connect(
-        lambda: window._preview_current_champion())
-    QShortcut(QKeySequence("Delete"), window).activated.connect(
-        lambda: window._delete_selected_photo())
-    QShortcut(QKeySequence("Ctrl+Z"), window).activated.connect(
-        lambda: window._undo_last())
-    QShortcut(QKeySequence("F5"), window).activated.connect(
-        lambda: window.all_batches_page.refresh())
-    QShortcut(QKeySequence("Ctrl+S"), window).activated.connect(
-        lambda: save_settings({
-            'theme': {0: 'dark', 1: 'light', 2: 'auto'}.get(window._theme_card.comboBox.currentIndex(), 'auto'),
-            'mica': window._mica_card.switchButton.isChecked(),
-            'crop_size': window._crop_card.slider.value(),
-            'jump': window._jump_card.switchButton.isChecked(),
-            'workers': window._workers_card.comboBox.currentText(),
-            'output_mode': window._output_card.comboBox.currentIndex(),
-            'output_path': window._output_path_edit.text(),
-            'sound_idx': window._sound_card.comboBox.currentIndex(),
-            'cleanup': window._cleanup_card.comboBox.currentIndex(),
-            'notify': window._notify_card.switchButton.isChecked(),
-            'detect_mode': window._detect_card.comboBox.currentIndex(),
-            'force_no_exif': window._no_exif_card.switchButton.isChecked(),
-            'denoise_mode': window._denoise_card.comboBox.currentIndex(),
-            'denoise_strength': window._denoise_strength_card.slider.value(),
-            'iso_auto': window._iso_denoise_card.switchButton.isChecked(),
-            'iso_threshold': window._iso_threshold_card.slider.value(),
-            'dynamic_threads': window._dynamic_thread_card.switchButton.isChecked(),
-            'phash_threshold': window._phash_threshold_card.slider.value(),
-            'thumb_full': window._thumb_full_card.comboBox.currentIndex(),
-            'recursive': window._recursive_card.switchButton.isChecked(),
-            'auto_align': window._align_card.switchButton.isChecked(),
-            'auto_align_auto': window._align_auto_card.switchButton.isChecked(),
-                    }))
-
-    # 应用保存的主题
-    theme_idx = {'dark': 0, 'light': 1, 'auto': 2}.get(theme_str, 2)
-    window._theme_card.comboBox.setCurrentIndex(theme_idx)
-
-    # ── 从 JSON 恢复所有设置 ──
-    mica = settings.get('mica', True)
-    window._mica_card.switchButton.setChecked(mica)
-
-    crop_saved = settings.get('crop_size', 800)
-    window._crop_card.slider.setValue(crop_saved)
-    window._dash.crop_slider.setValue(crop_saved)
-    window._dash._crop_size = crop_saved
-    window._dash.crop_lbl.setText(f"{crop_saved}×{crop_saved}")
-
-    jump_saved = settings.get('jump', False)
-    window._jump_card.switchButton.setChecked(jump_saved)
-
-    workers_saved = settings.get('workers', '8')
-    idx_w = max(0, window._workers_card.comboBox.findText(workers_saved))
-    window._workers_card.comboBox.setCurrentIndex(idx_w)
-
-    output_mode = settings.get('output_mode', 0)
-    window._output_card.comboBox.setCurrentIndex(output_mode)
-    RankingPage._delete_output_mode = output_mode
-    FullPreviewDialog._output_mode = output_mode
-    window._output_path_widget.setVisible(output_mode == 2)
-
-    output_path = settings.get('output_path', '未选择')
-    window._output_path_edit.setText(output_path)
-
-    sound_idx = settings.get('sound_idx', 0)
-    window._sound_card.comboBox.setCurrentIndex(min(sound_idx, window._sound_card.comboBox.count() - 1))
-
-    cleanup_idx = settings.get('cleanup', 2)
-    window._cleanup_card.comboBox.setCurrentIndex(cleanup_idx)
-
-    notify_saved = settings.get('notify', False)
-    window._notify_card.switchButton.setChecked(notify_saved)
-    app.setProperty('notify_enabled', notify_saved)
-
-    # ── 分组设置（在批次恢复之后才触发完整原图缩略图加载） ──
-    detect_mode = settings.get('detect_mode', 0)
-    window._detect_card.comboBox.setCurrentIndex(detect_mode)
-    window._dash._detect_combo.setCurrentIndex(detect_mode)
-    force_no_exif = settings.get('force_no_exif', False)
-    window._no_exif_card.switchButton.setChecked(force_no_exif)
-    window._align_card.switchButton.setChecked(settings.get('auto_align', True))
-    window._align_auto_card.switchButton.setChecked(settings.get('auto_align_auto', True))
-    denoise_mode = settings.get('denoise_mode', 1)
-    window._denoise_card.comboBox.setCurrentIndex(denoise_mode)
-    denoise_strength = settings.get('denoise_strength', 30)
-    window._denoise_strength_card.slider.setValue(denoise_strength)
-    window._denoise_strength_card.contentLabel.setText(str(denoise_strength))
-    window._iso_denoise_card.switchButton.setChecked(settings.get('iso_auto', False))
-    window._iso_threshold_card.slider.setValue(settings.get('iso_threshold', 2000))
-    dynamic_on = settings.get('dynamic_threads', True)
-    window._dynamic_thread_card.switchButton.setChecked(dynamic_on)
-    ProcessingService.instance().configure(dynamic=dynamic_on)
-    from PyQt5.QtCore import QTimer as _PermitTimer
-    _permit_timer = _PermitTimer()
-    _permit_timer.timeout.connect(lambda: window._dynamic_thread_card.setTitle(
-        f"内存自适应 · 当前: {RawSharpnessPicker._current_permits} 线程"))
-    _permit_timer.start(1000)
-    phash_threshold = settings.get('phash_threshold', 20)
-    window._phash_threshold_card.slider.setValue(phash_threshold)
-
-    # ── 恢复保存的批次（显示加载提示） ──
-    nav_widget = window.navigationInterface
-    if cleanup_idx != 0:  # 非「关闭即清空」模式才恢复
-        saved = load_batches()
-        n_batches = len(saved)
-        window._dash.scanning_lbl.setText(f"正在加载 {n_batches} 个批次...")
-        window._dash.scanning_lbl.setVisible(True)
-        if n_batches > 10:
-            window._scan_warning = _notify('warning', "提示", "正在加载历史排名，不建议操作界面",
-                                                   duration=-1, parent=window)
-        QApplication.processEvents()
-        now = time.time()
-        for i, bd in enumerate(saved):
-            if cleanup_idx == 1 and now - bd.get('timestamp', 0) > 86400:
-                continue
-            info = window._bm.restore_batch(bd)
-            window._add_batch_nav(info.id, info.name, defer_add=True)
-            if i % 5 == 0:
-                window._dash.scanning_lbl.setText(f"正在加载 {i+1}/{n_batches} 个批次")
-                QApplication.processEvents()
-        window._dash.scanning_lbl.setVisible(False)
-        window._flush_deferred_navs()
-        # 立即用索引数据刷新网格（缩略图先显示占位/裁切图，不加载完整结果）
-        window.all_batches_page.refresh()
-        _close_warning(window)
-        # 后台线程预热冠军缩略图缓存：只解析各批次文件里的冠军路径与内嵌
-        # 缩略图，不实例化完整结果（区域数组），界面保持流畅；每 8 批刷新一次
-        if RankingPage._thumb_mode >= 1 and window._bm.order:
-            def _warm_thumbs():
-                try:
-                    _tsize = max(80, window.all_batches_page._card_w - 40)
-                    _n = 0
-                    for _b in list(window._bm.all_batches()):
-                        try:
-                            _bf = os.path.join(_batches_dir(), f"b_{_b.id}.json")
-                            with open(_bf, 'r', encoding='utf-8') as _f:
-                                _d = json.load(_f)
-                            _r0 = (_d.get('results') or [{}])[0]
-                            _p = _r0.get('path', '')
-                            if _p and os.path.exists(_p):
-                                _load_thumb_fast(_p, _tsize, {'full_thumb': _r0.get('full_thumb', '')})
-                        except Exception:
-                            pass
-                        _n += 1
-                        if _n % 8 == 0:
-                            window._warm_tick.emit()
-                    window._warm_tick.emit()
-                except Exception:
-                    pass
-            threading.Thread(target=_warm_thumbs, daemon=True, name="thumb-warm").start()
-
-    # ── 完整原图缩略图模式 ──
-    thumb_idx = settings.get('thumb_full', 2)
-    RankingPage._thumb_mode = thumb_idx
-    window._thumb_full_card.comboBox.setCurrentIndex(thumb_idx)
-    window._thumb_full_card.comboBox.currentIndexChanged.connect(
-        lambda idx: _reload_thumbs(window, idx))
-    recursive_saved = settings.get('recursive', True)
-    window._recursive_card.switchButton.setChecked(recursive_saved)
-
-    # ── 定时自动保存设置 ──
-    _autosave_timer = QTimer()
-    _autosave_timer.timeout.connect(lambda: save_settings({
-        'theme': {0: 'dark', 1: 'light', 2: 'auto'}.get(window._theme_card.comboBox.currentIndex(), 'auto'),
-        'mica': window._mica_card.switchButton.isChecked(),
-        'crop_size': window._crop_card.slider.value(),
-        'jump': window._jump_card.switchButton.isChecked(),
-        'workers': window._workers_card.comboBox.currentText(),
-        'output_mode': window._output_card.comboBox.currentIndex(),
-        'output_path': window._output_path_edit.text(),
-        'sound_idx': window._sound_card.comboBox.currentIndex(),
-        'cleanup': window._cleanup_card.comboBox.currentIndex(),
-        'notify': window._notify_card.switchButton.isChecked(),
-        'detect_mode': window._detect_card.comboBox.currentIndex(),
-        'force_no_exif': window._no_exif_card.switchButton.isChecked(),
-        'denoise_mode': window._denoise_card.comboBox.currentIndex(),
-        'denoise_strength': window._denoise_strength_card.slider.value(),
-        'iso_auto': window._iso_denoise_card.switchButton.isChecked(),
-        'iso_threshold': window._iso_threshold_card.slider.value(),
-        'dynamic_threads': window._dynamic_thread_card.switchButton.isChecked(),
-        'phash_threshold': window._phash_threshold_card.slider.value(),
-        'thumb_full': window._thumb_full_card.comboBox.currentIndex(),
-        'recursive': window._recursive_card.switchButton.isChecked(),
-            }))
-    _autosave_timer.start(30000)  # 每 30 秒自动保存
-    # dirty_only=True：只序列化有改动的批次，避免全量 JPEG 编码造成周期性卡顿
-    _autosave_timer.timeout.connect(lambda: save_batches(window._bm, dirty_only=True) if window._cleanup_card.comboBox.currentIndex() != 0 else None)
-
-    # ── 退出时保存 + 清理 ──
-    def on_quit():
-        ci = window._cleanup_card.comboBox.currentIndex()
-        if ci == 0:  # 关闭程序即清空
-            for bid in list(window._bm.order):
-                window._bm.remove(bid)
-            try:
-                bdir = _batches_dir()
-                if os.path.exists(bdir):
-                    import shutil
-                    shutil.rmtree(bdir)
-            except Exception:
-                pass
-        else:
-            save_batches(window._bm)
-
-        s = {
-            'theme': {0: 'dark', 1: 'light', 2: 'auto'}.get(
-                window._theme_card.comboBox.currentIndex(), 'auto'),
-            'mica': window._mica_card.switchButton.isChecked(),
-            'crop_size': window._crop_card.slider.value(),
-            'jump': window._jump_card.switchButton.isChecked(),
-            'workers': window._workers_card.comboBox.currentText(),
-            'output_mode': window._output_card.comboBox.currentIndex(),
-            'output_path': window._output_path_edit.text(),
-            'sound_idx': window._sound_card.comboBox.currentIndex(),
-            'cleanup': ci,
-            'notify': window._notify_card.switchButton.isChecked(),
-            'detect_mode': window._detect_card.comboBox.currentIndex(),
-            'force_no_exif': window._no_exif_card.switchButton.isChecked(),
-            'denoise_mode': window._denoise_card.comboBox.currentIndex(),
-            'denoise_strength': window._denoise_strength_card.slider.value(),
-            'iso_auto': window._iso_denoise_card.switchButton.isChecked(),
-            'iso_threshold': window._iso_threshold_card.slider.value(),
-            'dynamic_threads': window._dynamic_thread_card.switchButton.isChecked(),
-            'phash_threshold': window._phash_threshold_card.slider.value(),
-            'thumb_full': window._thumb_full_card.comboBox.currentIndex(),
-            'recursive': window._recursive_card.switchButton.isChecked(),
-                    }
-        save_settings(s)
-    app.aboutToQuit.connect(on_quit)
-
-    sys.exit(app.exec_())
-
-if __name__ == "__main__":
-    main()

@@ -34,12 +34,28 @@ Windows 桌面工具，从同一场景拍摄的多张照片中自动挑选最清
 ## 安装与运行
 
 ```bash
-# 安装依赖
-pip install numpy rawpy pillow PyQt5 PyQt-Fluent-Widgets
+# 安装（含开发依赖）
+pip install -e ".[dev]"
+
+# 首次运行前拉取 ExifTool（35MB，不入 git）
+python scripts/fetch_exiftool.py
 
 # 运行
-python picker_main.py
+python -m sharpnesspicker        # 或：python main.py
 ```
+
+不想装包的话，也可以 `pip install -r requirements.txt` 后 `python main.py`。
+
+## 开发
+
+```bash
+ruff check src               # 静态检查
+pytest                       # 单元测试 + 端到端管线测试
+python scripts/smoke_test.py  # 离屏构建主窗口，验证启动链路
+```
+
+代码按 `ui / app / domain / infra / core` 分层，依赖只允许自上而下；`domain/` 是纯算法层，
+不依赖 Qt，可脱离图形环境测试。运行日志写入 `data/logs/app.log`。详见 [CLAUDE.md](CLAUDE.md)。
 
 ## 快速使用
 
@@ -54,23 +70,16 @@ python picker_main.py
 
 ```powershell
 pip install pyinstaller
-pyinstaller --onefile --windowed --name SharpnessPicker ^
-  --collect-all qfluentwidgets ^
-  --collect-all rawpy ^
-  --exclude-module scipy ^
-  --exclude-module matplotlib ^
-  --exclude-module cv2 ^
-  --exclude-module PIL.ImageFilter ^
-  --strip ^
-  --add-data "icon;icon" ^
-  --add-data "audio;audio" ^
-  --icon icon\SharpnessPicker.ico ^
-  picker_main.py
+python scripts/fetch_exiftool.py
+pyinstaller SharpnessPicker.spec
 ```
 
-EXE 生成在 `dist\SharpnessPicker.exe`，体积约 68 MB。
+EXE 生成在 `dist\SharpnessPicker.exe`，单文件、体积约 68 MB。打包参数（含
+`--collect-all qfluentwidgets`、`--exclude-module scipy/matplotlib`、图标与资源目录）
+全部集中在 `SharpnessPicker.spec` 里，改配置只改这一处。
 
-> 如果使用 EXE 版本，需将 `exiftool.exe` 放在 EXE 同目录下，或下载 [ExifTool](https://exiftool.org/) 放入 `exiftool-13.58_64/` 子目录（打包时会自动包含）。
+> ExifTool 目录不入 git，发布前必须先跑 `scripts/fetch_exiftool.py`，否则打出来的
+> EXE 只能走「整图清晰度」模式。
 
 ## 数据文件
 
@@ -90,12 +99,14 @@ EXE 生成在 `dist\SharpnessPicker.exe`，体积约 68 MB。
 
 ## 清晰度评分原理
 
-支持两种评分模式，在设置中切换：
+两种评分模式，在设置中切换：
 
-- **整图方差**：直接对整张照片做 3×3 Laplacian 核卷积 → 方差计算，无需对焦点，兼容任何相机
+- **整图方差**：直接对整张照片做 Sobel 梯度（Tenengrad）能量求和，无需对焦点，兼容任何相机
 - **手动框选**：处理前弹出框选界面，由你亲自指定对焦区域（默认 600×600），程序裁切该区域后评分
 
-分数越高表示边缘越锐利、照片越清晰。
+算法实现是 **Tenengrad（Sobel 梯度平方和）**，不是早期文档里写的 Laplacian 方差 ——
+两者都能反映锐度，但 Tenengrad 对高频边缘更敏感、对整体曝光变化更稳。
+分数越高表示边缘越锐利、照片越清晰（仅在同类构图之间横向比较有意义）。
 
 ## 依赖
 
@@ -103,11 +114,13 @@ EXE 生成在 `dist\SharpnessPicker.exe`，体积约 68 MB。
 |----|------|
 | PyQt5 | Qt5 Python 绑定（PyQt-Fluent-Widgets） |
 | qfluentwidgets | Fluent Design 组件库 |
-| numpy | Laplacian 清晰度计算（手写 3×3 核） |
+| numpy | 梯度计算与数组运算 |
+| opencv-python-headless | Sobel / 双边 / NLM 滤波、模板匹配 |
 | pillow | 图片加载、缩放、缩略图 |
 | rawpy | RAW 文件解码（可选） |
 | ExifTool | 相机对焦点解析（可选，外部 exe） |
 | pyinstaller | EXE 打包（开发依赖） |
+| ruff / pytest | 静态检查与测试（开发依赖） |
 
 ## 许可证
 

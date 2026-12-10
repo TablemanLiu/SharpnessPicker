@@ -11,10 +11,17 @@
   并在完成后自动提交组内其余文件（替代旧版 Phase1/Phase2 两段式池）；
 - 内存自适应改为事件驱动：提交/取任务时按需刷新许可数，删除常驻轮询线程。
 """
-import os, time, threading
+import os
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
-from picker_core import RawSharpnessPicker, load_image_rgb
+from ..core.constants import MAX_CONCURRENCY
+from ..core.logging import get_logger
+from ..infra.imageio import load_image_rgb
+from .pipeline import RawSharpnessPicker
+
+log = get_logger(__name__)
 
 
 class CancellationToken:
@@ -28,9 +35,6 @@ class CancellationToken:
     def set(self): self._ev.set()
     def is_set(self): return self._ev.is_set()
     def clear(self): self._ev.clear()
-
-
-_HARD_CAP = 64
 
 
 def build_align_primer(picker, files, manual_center, crop_size, use_exif):
@@ -83,7 +87,7 @@ def build_align_primer(picker, files, manual_center, crop_size, use_exif):
                     except Exception:
                         continue
         except Exception as e:
-            print(f"[服务] 参考预计算异常: {e}")
+            log.exception("参考预计算异常: %s", e)
         return align_ref, align_ref_path, et_cache
     return _prime
 
@@ -144,7 +148,7 @@ class BatchHandle:
                 if et_cache:
                     self.params['et_cache'] = et_cache
         except Exception as e:
-            print(f"[服务] 前置作业失败: {e}")
+            log.exception("前置作业失败: %s", e)
         self._submit_rest()
 
     def _on_job_done(self, path, result):
@@ -212,7 +216,7 @@ class ProcessingService:
 
     # ── 池管理 ──
     def _new_executor(self):
-        n = min(_HARD_CAP, max(2, self._desired))
+        n = min(MAX_CONCURRENCY, max(2, self._desired))
         self._pool = ThreadPoolExecutor(max_workers=n, thread_name_prefix="sp")
 
     def configure(self, desired=None, dynamic=None):
@@ -335,8 +339,7 @@ class ProcessingService:
                 token=h.token)
             h._on_job_done(path, res)
         except Exception:
-            import traceback
-            traceback.print_exc()
+            log.exception("单张作业异常: %s", path)
             h._on_job_done(path, {
                 'path': path, 'name': os.path.basename(path),
                 'focus_point': (0, 0), 'exif_info': {},

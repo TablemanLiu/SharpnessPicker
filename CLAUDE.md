@@ -5,119 +5,102 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## 运行与开发
 
 ```bash
-# 安装依赖
-pip install numpy rawpy pillow PyQt5 PyQt-Fluent-Widgets
+# 安装（含开发依赖）
+pip install -e ".[dev]"
 
-# 运行程序（主版本）
-python picker_main.py
+# 首次运行前拉取 ExifTool（35MB，不入 git）
+python scripts/fetch_exiftool.py
 
-# 旧版（CustomTkinter，不再维护）
-python picker.py
+# 运行
+python -m sharpnesspicker        # 或：python main.py
+sharpnesspicker                  # pip 安装后的 GUI 入口
 
-# 快速打包（首次需运行完整命令生成本地 spec 文件）
+# 质量检查
+ruff check src
+pytest
+python scripts/smoke_test.py     # 离屏构建主窗口，验证导入与启动链路
+
+# 打包
 pyinstaller SharpnessPicker.spec
-
-# 完整打包命令（首次或修改 spec 后）
-pip install pyinstaller
-pyinstaller --onefile --windowed --name SharpnessPicker ^
-  --collect-all qfluentwidgets ^
-  --collect-all rawpy ^
-  --exclude-module scipy ^
-  --exclude-module matplotlib ^
-  --strip ^
-  --add-data "icon;icon" ^
-  --add-data "audio;audio" ^
-  --add-data "exiftool-13.58_64;exiftool-13.58_64" ^
-  --icon icon\SharpnessPicker.ico ^
-  picker_main.py
 ```
 
-打包后的 EXE 在 `dist\SharpnessPicker.exe`，体积约 **68 MB**。
-
-### EXE 内含文件清单
-
-打包进 `SharpnessPicker.exe` 内部（自解压）：
-| 类别           | 内容                                                                   |
-| -------------- | ---------------------------------------------------------------------- |
-| Python 运行时  | python313.dll, 标准库 (base_library.zip)                               |
-| PyQt5          | Qt5Core, Qt5Gui, Qt5Widgets, Qt5Multimedia, Qt5Network, Qt5Svg, Qt5Xml |
-| qfluentwidgets | Fluent 主题资源、图标、组件                                            |
-| 图像处理       | numpy, pillow, rawpy (`_rawpy.pyd`, 各相机模板), opencv-python-headless |
-| 资源文件       | `icon.png`, `audio/` 目录下的通知音效                                  |
-
-**打包时被排除的大型无关库**：scipy（15MB）、matplotlib（15MB）— 本项目不需要它们。
-
-### ExifTool 处理方式
-
-整个 `exiftool-13.58_64/` 文件夹通过 `--add-data "exiftool-13.58_64;exiftool-13.58_64"` 打包进 EXE，
-运行时 PyInstaller 自解压到临时目录，`_find_exiftool()` 自动在临时目录下搜索 `exiftool(-k).exe`。
-
-### 打包注意事项
-- `--onefile` 生成单个 EXE，首次启动稍慢（自解压）
-- `--windowed` 禁止控制台窗口（纯 GUI 模式），子进程（exiftool）加 `CREATE_NO_WINDOW` 也不闪现黑框
-- `--collect-all qfluentwidgets` 确保 Fluent 主题资源打包完整
-- `--add-data "audio;audio"` 打包自定义通知音效目录
-- `--add-data "exiftool-13.58_64;exiftool-13.58_64"` 打包 ExifTool 完整文件夹
-- `--strip` 去除调试符号可缩小体积 ~5%
-- `--exclude-module scipy matplotlib` 排除无关大型库可减体积 ~50%
+打包产物：`dist/SharpnessPicker.exe`，约 68 MB。spec 的 `Analysis` 指向 `main.py`，
+并通过 `pathex=['src']` 解析包路径。
 
 ## 项目概述
 
-Windows 桌面工具，从同一场景拍摄的多张照片中自动挑选最清晰的一张。核心思路：通过 ExifTool 读取索尼 MakerNote 对焦点 → 裁剪对焦点周围 600×600px 区域 → Laplacian 方差评分 → 排名输出。每张图独立使用自己的对焦点。
+Windows 桌面工具，从同一场景拍摄的多张照片中自动挑选最清晰的一张。
+流程：ExifTool 读对焦点 → 裁切对焦点周围 600×600 → Tenengrad（Sobel 梯度能量）评分 → 排名。
 
-## 代码架构
+注意：早期 README/文档写的「Laplacian 方差」与实现不符，实现是 Sobel 梯度平方和。
 
-主文件 `picker_main.py`（~2100 行），基于 PyQt5 + PyQt-Fluent-Widgets（Windows 11 Fluent Design）。
+## 目录结构
 
-### RawSharpnessPicker（核心算法层）
-- `_exiftool_focus()` — 通过 ExifTool 读取索尼 MakerNote 对焦点坐标
-- `_full_image_sharpness()` — 全图 Laplacian 方差（整图清晰度模式的兜底）
-- `extract_focus_region()` — 裁剪对焦点周围正方形区域
-- `calculate_sharpness()` — Laplacian 方差计算（手写 3×3 numpy 核，带噪声阈值过滤）
-- `process_files()` — 同步兼容入口，内部委托给全局 ProcessingService
-- `keep_sharpest_only()` — 将除第一名外的照片移走（支持待删除文件夹 / 回收站 / 自定义路径三种模式）
+```
+src/sharpnesspicker/
+├── __main__.py          入口：日志 → 数据迁移 → QApplication → 快捷键 → 自动保存
+├── core/                无业务依赖的基础设施
+│   ├── paths.py         app/data/logs 路径（frozen 与源码两种模式）
+│   ├── settings.py      settings.json 读写
+│   ├── logging.py       滚动日志 + sys/threading excepthook
+│   └── constants.py     裁切尺寸、ISO 阈值、并发上限、pHash 参数
+├── domain/              纯算法，禁止 import PyQt5（可脱离 GUI 单测）
+│   ├── scoring.py       Tenengrad 评分 / 整图评分
+│   ├── regions.py       对焦点裁切、中心正方形
+│   ├── denoise.py       双边 / 导向 / 小波 / NLM
+│   ├── align.py         模板匹配偏移校正
+│   ├── focus.py         Sony/Canon/Nikon/Olympus 焦点换算 + 元数据筛选
+│   └── grouping.py      pHash 与汉明距离
+├── infra/               外部依赖的适配层
+│   ├── exiftool.py      可执行文件定位、常驻会话（惰性启动）、批量读取
+│   ├── imageio.py       RAW/PIL 解码、base64 缩略图、内存缩略图缓存
+│   ├── recycle.py       SHFileOperationW 回收站
+│   ├── fs.py            移出非最佳照片（待删除目录/回收站/自定义）
+│   ├── storage.py       批次持久化 + 旧格式迁移
+│   ├── memory.py        可用内存查询
+│   └── qt_image.py      numpy → QPixmap
+├── app/                 用例编排
+│   ├── pipeline.py      RawSharpnessPicker 门面 + 单张处理流程
+│   ├── service.py       全局线程池、CancellationToken、前置作业
+│   ├── batching.py      BatchInfo / BatchManager（Qt 信号桥）
+│   ├── workers.py       PhashWorker
+│   └── grouping.py      phash(path) 组合层
+└── ui/                  Qt 界面
+    ├── main_window.py   MainWindow（导航壳 + 批次编排）
+    ├── dashboard.py / ranking.py / batches_page.py
+    ├── preview_dialog.py / manual_dialog.py
+    ├── preview_cache.py 全分辨率图片缓存 + 预热线程
+    ├── app_settings.py  界面状态 ↔ JSON 的唯一映射（collect/apply）
+    ├── theme.py         高 DPI、字体缩放、滚动条样式、图标
+    └── notify.py        InfoBar 通知
+```
 
-### ProcessingService（统一调度层，picker_service.py）
-- 全局唯一线程池：单批 / 文件夹扫描 / 追加照片 / 重新框选全部以文件级作业提交至此
-- `CancellationToken` — 贯穿 EXIF→解码→对齐→降噪各阶段边界，毫秒级协作取消（无 terminate）
-- `build_align_primer()` — 前置作业：批量读整组 EXIF + 预计算偏移校正参考区域（单一实现）
-- `ExifToolSession`（core 层）— `-stay_open` 常驻进程，stdin 流式查询；崩溃自愈、缺失时退回一次性子进程
-- 内存自适应事件驱动：提交/取任务时按比例准入（`_DECODE_BUDGET_MB` 每许可内存预算）刷新解码许可，无常驻监控线程
+依赖方向只允许自上而下：`ui → app → domain / infra → core`。
+`domain/` 里出现 `from PyQt5` 就是设计事故（CI 靠单测能否离屏运行来间接约束）。
 
-### GUI 层
-- `MainWindow(MSFluentWindow)` — Qt 导航壳：Dashboard、全部历史、排名页、设置、帮助
-- `DashboardPage` — 文件选择（按钮 + 拖拽）、裁切滑块、手动/自动对焦开关、进度条
-- `AllBatchesPage` — 批次历史网格，Ctrl+滚轮调大小，按钮：全部仅保留最清晰 / 清除历史
-- `RankingPage` — 可拖拽排序的 RankingCard 网格；处理中逐卡增量上屏（`add_result_card`）
-- `RankingCard(CardWidget)` — 单张结果卡片：排名徽章、裁剪缩略图、文件名、清晰度分数、右键菜单
-- `FullPreviewDialog` — 全尺寸预览：滚轮缩放、拖拽平移、整图/裁切按钮
-- `ManualSelectDialog` — 手动框选对焦区域
-- `_BatchSignals(QObject)` — 批次信号桥：工作线程回调 → GUI 线程排队信号（models 层）
-- `PhashWorker(QThread)` — pHash 分组 + EXIF 时间排序（信号 groupsReady/progress/error）
-- `BatchInfo` / `BatchManager` — 批次状态管理与 JSON 持久化
+## 关键设计
 
-## 关键依赖
-
-| 库                    | 用途                                                      |
-| --------------------- | --------------------------------------------------------- |
-| PyQt5                 | Qt5 Python 绑定（PyQt-Fluent-Widgets）                    |
-| qfluentwidgets        | Fluent Design 组件库                                      |
-| numpy                 | Laplacian 清晰度计算（手写 3×3 核）                       |
-| pillow                | 图片加载/缩放/缩略图                                      |
-| rawpy                 | RAW 文件解码（ARW/CR2/NEF/RAF/DNG），可选                 |
-| ExifTool（外部 .exe） | 索尼 MakerNote 对焦点解析（可选，找不到则用网格采样兜底） |
-| pyinstaller           | 打包 EXE（开发依赖）                                      |
+- **ProcessingService**：全局唯一线程池，单批/文件夹扫描/追加/重新框选全部以文件级作业提交；
+  `CancellationToken` 贯穿 EXIF→解码→对齐→降噪边界，取消是毫秒级协作式（不 terminate）。
+- **前置作业（primer）**：`build_align_primer()` 批量读整组 EXIF 并预计算偏移校正参考区域，
+  完成后自动提交组内其余文件，替代旧版两段式线程池。
+- **内存自适应**：`DynamicSemaphore` 按「可用内存 ÷ 解码预算」动态调整解码许可，
+  在提交/取任务时事件驱动刷新，无常驻监控线程。
+- **批次持久化**：`data/batches/index.json` + 每批一个 `b_<id>.json`；定时保存只写脏批次。
+- **日志**：`data/logs/app.log`（3×1MB 滚动）。窗口化 EXE 没有控制台，排查问题先看这里。
 
 ## 持久化文件
 
-| 文件            | 内容                                                             |
-| --------------- | ---------------------------------------------------------------- |
-| `settings.json` | 主题、裁切尺寸、手动对焦、跳转、并发数、输出模式、通知、清理策略 |
-| `batches.json`  | 批次元数据 + base64 缩略图（最多保留 30 个批次）                 |
+| 文件 | 内容 |
+| --- | --- |
+| `data/settings.json` | 主题、裁切尺寸、并发数、输出模式、降噪、通知、清理策略 |
+| `data/batches/index.json` | 批次索引（含 base64 缩略图），最多 30 个 |
+| `data/batches/b_<id>.json` | 各批次完整结果，按需加载 |
+| `data/logs/app.log` | 运行日志 |
 
 ## 完成前必做
 
-- **语法检查**：每次修改后运行 `python -c "import py_compile; py_compile.compile('picker_main.py', doraise=True)"`
-- **导入检查**：确认 import 语句覆盖所有使用的符号
-- **实际运行**：修改 GUI 代码后必须 `python picker_main.py` 实测
-- **不要声称完成**：除非已验证语法通过 + 无遗漏的 import 或变量引用
+- `ruff check src` 通过
+- `pytest` 通过（含端到端 `tests/test_pipeline.py`）
+- 改了 UI 就 `python scripts/smoke_test.py`；改完窗口相关代码建议再真机 `python -m sharpnesspicker` 跑一次
+- 不要声称完成，除非上面三项都验证过

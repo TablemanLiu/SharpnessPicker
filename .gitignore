@@ -1,18 +1,35 @@
-*.ARW
+# ── Python ──
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
 
-test/
-
-test2/
-
-.claude/
-
+# ── 打包产物 ──
 dist/
+*.exe
 
+# ── 运行时数据（settings / batches / logs）──
+data/
+batches.json
+# qfluentwidgets 自己在工作目录生成的配置文件
+config/
+
+# ── 不入库的外部工具与参考代码 ──
+# ExifTool 体积 35MB+，由 scripts/fetch_exiftool.py 按需下载；
+# 发版打包时仍需要本地存在该目录。
+exiftool-*/
 PyQt-Fluent-Widgets-master/
 
-__pycache__/
+# ── 本地测试素材（含私有照片，禁止入库）──
+test/
+test2/
+*.ARW
+*.arw
+*.CR2
 
-batches.json
-*.json
-/.claude
-/build
+# ── 工具配置 ──
+.claude/

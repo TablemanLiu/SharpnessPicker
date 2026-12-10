@@ -1,0 +1,8 @@
+# 兼容入口：pip install -r requirements.txt
+# 正式依赖声明在 pyproject.toml，这里只是给不装包的人一条捷径。
+numpy>=1.24
+pillow>=10.0
+PyQt5>=5.15.9,<5.16
+PyQt-Fluent-Widgets>=1.11,<2
+opencv-python-headless>=4.8
+rawpy>=0.19
