@@ -74,7 +74,7 @@ python scripts/fetch_exiftool.py
 pyinstaller SharpnessPicker.spec
 ```
 
-EXE 生成在 `dist\SharpnessPicker.exe`，单文件、体积约 68 MB。打包参数（含
+EXE 生成在 `dist\SharpnessPicker.exe`，单文件、体积约 115 MB。打包参数（含
 `--collect-all qfluentwidgets`、`--exclude-module scipy/matplotlib`、图标与资源目录）
 全部集中在 `SharpnessPicker.spec` 里，改配置只改这一处。
 

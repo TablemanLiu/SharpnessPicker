@@ -24,7 +24,7 @@ python scripts/smoke_test.py     # 离屏构建主窗口，验证导入与启动
 pyinstaller SharpnessPicker.spec
 ```
 
-打包产物：`dist/SharpnessPicker.exe`，约 68 MB。spec 的 `Analysis` 指向 `main.py`，
+打包产物：`dist/SharpnessPicker.exe`，约 115 MB。spec 的 `Analysis` 指向 `main.py`，
 并通过 `pathex=['src']` 解析包路径。
 
 ## 项目概述
