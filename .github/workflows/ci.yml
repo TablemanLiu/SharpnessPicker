@@ -28,7 +28,7 @@ jobs:
         run: python -m compileall -q src
 
       - name: Lint
-        run: ruff check src
+        run: ruff check src scripts conftest.py main.py
 
       - name: Type check
         run: mypy

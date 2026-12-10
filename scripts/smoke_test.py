@@ -1,38 +1,78 @@
-"""冒烟测试：导入全部模块 + 构建主窗口（离屏渲染，不弹窗）。"""
+"""冒烟测试：导入全部模块 + 构建主窗口（离屏渲染，不弹窗）。
 
+用法：python scripts/smoke_test.py
+"""
+
+import importlib
 import os
 import sys
 import time
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
+SRC = Path(__file__).resolve().parent.parent / "src"
+if SRC.is_dir():
+    sys.path.insert(0, str(SRC))
 
-t0 = time.time()
-import sharpnesspicker  # noqa: E402
-from sharpnesspicker.app import batching, pipeline, service, workers  # noqa: E402
-from sharpnesspicker.core import constants, logging as sp_log, paths, settings  # noqa: E402
-from sharpnesspicker.domain import align, denoise, focus, grouping, regions, scoring  # noqa: E402
-from sharpnesspicker.infra import exiftool, fs, imageio, memory, qt_image, recycle, storage  # noqa: E402
-from sharpnesspicker.ui import (  # noqa: E402
-    app_settings, batches_page, dashboard, main_window, manual_dialog, notify,
-    preview_cache, preview_dialog, ranking, theme,
-)
+MODULES = [
+    "sharpnesspicker",
+    # core
+    "sharpnesspicker.core.constants", "sharpnesspicker.core.logging",
+    "sharpnesspicker.core.paths", "sharpnesspicker.core.settings",
+    # domain
+    "sharpnesspicker.domain.align", "sharpnesspicker.domain.denoise",
+    "sharpnesspicker.domain.focus", "sharpnesspicker.domain.grouping",
+    "sharpnesspicker.domain.regions", "sharpnesspicker.domain.scoring",
+    # infra
+    "sharpnesspicker.infra.exiftool", "sharpnesspicker.infra.fs",
+    "sharpnesspicker.infra.imageio", "sharpnesspicker.infra.memory",
+    "sharpnesspicker.infra.qt_image", "sharpnesspicker.infra.recycle",
+    "sharpnesspicker.infra.storage",
+    # app
+    "sharpnesspicker.app.batching", "sharpnesspicker.app.concurrency",
+    "sharpnesspicker.app.grouping", "sharpnesspicker.app.params",
+    "sharpnesspicker.app.pipeline", "sharpnesspicker.app.service",
+    "sharpnesspicker.app.workers",
+    # ui
+    "sharpnesspicker.ui.app_settings", "sharpnesspicker.ui.batches_page",
+    "sharpnesspicker.ui.dashboard", "sharpnesspicker.ui.main_window",
+    "sharpnesspicker.ui.manual_dialog", "sharpnesspicker.ui.notify",
+    "sharpnesspicker.ui.preview_cache", "sharpnesspicker.ui.preview_dialog",
+    "sharpnesspicker.ui.ranking", "sharpnesspicker.ui.theme",
+]
 
-sp_log.setup_logging(level=10)
-print(f"[1/3] 导入完成 {time.time() - t0:.1f}s  版本={sharpnesspicker.__version__}")
 
-from PyQt5.QtWidgets import QApplication  # noqa: E402
+def main() -> int:
+    from sharpnesspicker.core.logging import setup_logging
 
-theme.configure_high_dpi()
-app = QApplication([])
-theme.apply_theme(app, "dark")
+    setup_logging()
+    started = time.time()
+    for name in MODULES:
+        importlib.import_module(name)
+    print(f"[1/3] 导入 {len(MODULES)} 个模块完成 {time.time() - started:.1f}s")
 
-t1 = time.time()
-window = main_window.MainWindow()
-print(f"[2/3] MainWindow 构建成功 {time.time() - t1:.1f}s")
-print(f"      导航页={len(window._batch_pages)}  仪表盘={type(window._dash).__name__}")
+    from PyQt5.QtWidgets import QApplication
 
-app_settings.apply_settings(app, window, settings.load_settings())
-print("[3/3] 设置回填成功")
-window.close()
-print("SMOKE OK")
+    from sharpnesspicker.core.settings import load_settings
+    from sharpnesspicker.ui.app_settings import apply_settings
+    from sharpnesspicker.ui.main_window import MainWindow
+    from sharpnesspicker.ui.theme import apply_theme, configure_high_dpi
+
+    configure_high_dpi()
+    app = QApplication([])
+    apply_theme(app, "dark")
+
+    started = time.time()
+    window = MainWindow()
+    print(f"[2/3] MainWindow 构建成功 {time.time() - started:.1f}s")
+    print(f"      已恢复批次页={len(window._batch_pages)}")
+
+    apply_settings(app, window, load_settings())
+    print("[3/3] 设置回填成功")
+    window.close()
+    print("SMOKE OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
